@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, TypedDict
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypedDict
 
 import numpy as np
 
@@ -59,10 +59,30 @@ from src.averaging import (
     downsample_minmax,
 )
 from src.config import MAX_LIVE_SAMPLES
+from src.bulk import (
+    BulkLimitError,
+    BulkStopped,
+    SAMPLE_BYTES,
+    bulk_status,
+    completion_message,
+    copy_bulk_status,
+    describe_plan,
+    empty_bulk_status,
+    format_bytes,
+    format_duration,
+    ONBOARD_MEMORY_SAMPLES,
+    ensure_free_space,
+    plan_bulk_capture,
+    simulated_sample_chunk,
+    write_bulk_files,
+)
 from src.gage_shim import (
     ACQ_STATUS_BUSY_CALIB,
     ACQ_STATUS_READY,
+    ACQ_STATUS_TRIGGERED,
+    ACQ_STATUS_WAIT_TRIGGER,
     CALIB_TIMEOUT_S,
+    CS_TIMEOUT_DISABLE,
     RESULT_READY,
     RESULT_STOPPED,
     WAIT_SLICE_S,
@@ -467,9 +487,6 @@ def _child_wait_ready(
 
     while True:
         _pump_halt(cmd_q, halt_event, stop_event)
-        if _stopped(stop_event, halt_event):
-            _child_abort(acq, handle)
-            raise CaptureStopped("stopped")
         now = time.monotonic()
         st = acq.status(handle)
         if st < 0:
@@ -478,6 +495,11 @@ def _child_wait_ready(
             on_status(st)
         if st == ACQ_STATUS_READY:
             return
+        # Abort ends an in-flight record. During calibration it clicks the
+        # relays a second time, so wait that out and stop once it finishes.
+        if _stopped(stop_event, halt_event) and not board_is_calibrating(st):
+            _child_abort(acq, handle)
+            raise CaptureStopped("stopped")
         if st == ACQ_STATUS_BUSY_CALIB:
             if calib_t0 is None:
                 calib_t0 = now
@@ -499,13 +521,22 @@ def _child_wait_ready(
         result = acq.wait_ready(
             handle,
             WAIT_SLICE_S,
-            stop_check=lambda: _stopped(stop_event, halt_event),
+            stop_check=(
+                None
+                if board_is_calibrating(st)
+                else (lambda: _stopped(stop_event, halt_event))
+            ),
             on_status=on_status,
             pause_on_calib=False,
         )
         if result == RESULT_READY:
             return
         if result == RESULT_STOPPED:
+            st_now = acq.status(handle)
+            if st_now < 0:
+                raise RuntimeError(acq.error_string(st_now))
+            if board_is_calibrating(st_now):
+                continue
             _child_abort(acq, handle)
             raise CaptureStopped("stopped")
 
@@ -584,6 +615,9 @@ def _child_configure(
     trigger_timeout: Optional[int] = None,
     acq_backend: Optional[GageAcq] = None,
     reference_clock: bool = False,
+    build_xaxis: bool = True,
+    stop_check: Optional[Callable[[], bool]] = None,
+    on_status: Optional[Callable[[int], None]] = None,
 ) -> List[int]:
     import PyGage
     import GageSupport as gs
@@ -594,17 +628,35 @@ def _child_configure(
         trigger_timeout = int(app_config.get("TriggerTimeout", LIVE_TRIGGER_TIMEOUT))
     app_config["TriggerTimeout"] = int(trigger_timeout)
 
+    def _stopped_now() -> bool:
+        return stop_check is not None and stop_check()
+
+    def _wait_board(timeout_s: float) -> str:
+        if _stopped_now():
+            raise CaptureStopped("stopped")
+        result = backend.wait_ready(
+            handle,
+            timeout_s,
+            stop_check=stop_check,
+            on_status=on_status,
+        )
+        if result == RESULT_STOPPED:
+            raise CaptureStopped("stopped")
+        return result
+
     backend = acq_backend or GageAcq()
     # Only Abort if a shot is in flight. Abort on an idle board is what
     # clicks the Razor input relays between otherwise-identical Commits.
     try:
         st = backend.status(handle)
         if board_is_calibrating(st):
-            backend.wait_ready(handle, CALIB_TIMEOUT_S)
+            _wait_board(CALIB_TIMEOUT_S)
             st = backend.status(handle)
         if not can_start_capture(st) and st >= 0:
             backend.abort_and_settle(handle)
-            backend.wait_ready(handle, POST_COMMIT_READY_TIMEOUT_S)
+            _wait_board(POST_COMMIT_READY_TIMEOUT_S)
+    except CaptureStopped:
+        raise
     except Exception:
         pass
 
@@ -682,8 +734,7 @@ def _child_configure(
 
     # Commit often runs a full analog calibration (relays click for seconds).
     # Wait it out; Abort/Force here would click the relays again.
-    acq = GageAcq()
-    result = acq.wait_ready(handle, POST_COMMIT_READY_TIMEOUT_S)
+    result = _wait_board(POST_COMMIT_READY_TIMEOUT_S)
     if result != RESULT_READY:
         raise RuntimeError("Timed out waiting for board READY after Commit")
 
@@ -707,7 +758,11 @@ def _child_configure(
         chan = PyGage.GetChannelConfig(handle, ch)
         if isinstance(chan, dict):
             app_config["CachedChan"][int(ch)] = chan
-    app_config["XAxis"] = np.arange(-pre, post, dtype=np.float64)
+    # A bulk record can be billions of samples. Do not allocate that axis.
+    if build_xaxis:
+        app_config["XAxis"] = np.arange(-pre, post, dtype=np.float64)
+    else:
+        app_config.pop("XAxis", None)
 
     active_out = [ch for ch in active if ch in enabled] or active[:1] or [1]
     return active_out
@@ -826,6 +881,278 @@ def _child_finish_capture(
     if _stopped(stop_event, halt_event):
         return None
     return _child_transfer(handle, app_config, channels, acq)
+
+
+def _transfer_exact(board: GageAcq, handle, channel: int, offset: int, length: int):
+    """DMA one slice and copy it out of the reused driver buffer."""
+    buf, actual_start, actual_length = board.transfer(
+        handle,
+        int(channel),
+        int(offset),
+        int(length),
+        mode=0,
+        segment=1,
+    )
+    samples = np.asarray(buf[: int(actual_length)], dtype=np.int16).reshape(-1).copy()
+    if int(actual_start) != int(offset) or samples.size != int(length):
+        raise RuntimeError(
+            f"Channel {channel} transfer at sample {offset} returned "
+            f"start {actual_start}, length {samples.size} "
+            f"(asked for {length})."
+        )
+    return samples
+
+
+def _child_collect_bulk(
+    handle,
+    system_info: dict,
+    ini_path: str,
+    board: GageAcq,
+    app_config: dict,
+    spec: dict,
+    emit,
+    stop_event,
+    halt_event,
+    cmd_q,
+    on_board_status,
+) -> None:
+    """Capture one deep record into onboard memory, then write it to disk."""
+    import PyGage
+
+    channels = spec.get("channels") or [1]
+    sample_rate = int(spec.get("sample_rate") or 0)
+    limit = spec.get("limit")
+    unit = spec.get("unit")
+    save_path = spec.get("save_path") or ""
+    try:
+        range_mv = int(spec.get("input_range_mv") or 2000)
+    except (TypeError, ValueError):
+        range_mv = 2000
+    trigger = spec.get("trigger") if isinstance(spec.get("trigger"), dict) else None
+    reference_clock = bool(spec.get("reference_clock", False))
+
+    # The file is raw int16. A card that is not 16-bit must not start a
+    # record the writer would store at the wrong width.
+    sample_bytes = SAMPLE_BYTES
+    info = system_info if isinstance(system_info, dict) else {}
+    info_bytes = info.get("SampleSize")
+    if (
+        isinstance(info_bytes, int)
+        and not isinstance(info_bytes, bool)
+        and info_bytes != SAMPLE_BYTES
+    ):
+        raise RuntimeError(
+            f"Bulk collection writes 16-bit samples ({SAMPLE_BYTES} bytes). "
+            f"This digitizer reports {info_bytes}-byte samples."
+        )
+
+    depth_inc = _DEFAULT_DEPTH_INCREMENT
+    try:
+        import GageConstants as gc
+
+        cap = PyGage.GetSystemCaps(handle, gc.CAPS_DEPTH_INCREMENT)
+        if isinstance(cap, int) and cap > 0:
+            depth_inc = int(cap)
+    except Exception:
+        pass
+
+    # MaxMemory is the card's onboard depth in samples. Fall back to the
+    # 8 GS figure (100 MS/s for 80 s) when the driver does not report it.
+    memory_samples = ONBOARD_MEMORY_SAMPLES
+    reported = info.get("MaxMemory")
+    if (
+        isinstance(reported, int)
+        and not isinstance(reported, bool)
+        and reported >= depth_inc
+    ):
+        memory_samples = int(reported)
+    print(
+        f"Gage bulk: onboard memory {memory_samples} samples "
+        f"(driver MaxMemory={reported})"
+    )
+
+    plan = plan_bulk_capture(
+        channels=channels,
+        sample_rate=sample_rate,
+        limit=limit,
+        unit=unit,
+        save_path=str(save_path),
+        input_range_mv=range_mv,
+        sample_bytes=sample_bytes,
+        depth_increment=depth_inc,
+        memory_samples=memory_samples,
+    )
+    print(f"Gage bulk: {describe_plan(plan)}")
+    ensure_free_space(plan)
+
+    progress = {"last": 0.0, "trig": None, "st": None}
+
+    def stop_check() -> bool:
+        _pump_halt(cmd_q, halt_event, stop_event)
+        return _stopped(stop_event, halt_event)
+
+    def emit_state(state: str, message: str, **extra) -> None:
+        emit("bulk", bulk_status(state, message, plan, simulated=False, **extra))
+
+    def on_status(st: int) -> None:
+        if on_board_status is not None:
+            on_board_status(st)
+        now = time.monotonic()
+        changed = st != progress["st"]
+        progress["st"] = st
+        if st == ACQ_STATUS_TRIGGERED and progress["trig"] is None:
+            progress["trig"] = now
+        if not changed and (now - progress["last"]) < 0.25:
+            return
+        progress["last"] = now
+        if st == ACQ_STATUS_BUSY_CALIB:
+            emit_state("configuring", "Calibrating the analog front-end…")
+        elif progress["trig"] is not None and st != ACQ_STATUS_READY:
+            elapsed = now - progress["trig"]
+            emit_state(
+                "acquiring",
+                "Acquiring into onboard memory "
+                f"({format_duration(elapsed)} / "
+                f"{format_duration(plan.duration_s)})…",
+                elapsed_s=elapsed,
+            )
+        elif st == ACQ_STATUS_WAIT_TRIGGER:
+            emit_state(
+                "waiting",
+                "Waiting for the trigger… "
+                f"The record is {format_duration(plan.duration_s)} "
+                f"at {plan.sample_rate} S/s.",
+            )
+
+    emit_state(
+        "configuring",
+        f"Configuring the digitizer… {describe_plan(plan)}",
+    )
+    try:
+        active = _child_configure(
+            handle,
+            system_info,
+            ini_path,
+            plan.sample_rate,
+            list(plan.channels),
+            plan.input_range_mv,
+            0,
+            plan.samples_per_channel,
+            app_config,
+            trigger=trigger,
+            trigger_timeout=CS_TIMEOUT_DISABLE,
+            acq_backend=board,
+            reference_clock=reference_clock,
+            build_xaxis=False,
+            stop_check=stop_check,
+            on_status=on_status,
+        )
+    except CaptureStopped:
+        raise BulkStopped()
+    missing = [ch for ch in plan.channels if ch not in active]
+    if missing:
+        raise RuntimeError(
+            f"Digitizer did not enable channel {missing[0]} for this record."
+        )
+    committed_post = int(app_config.get("PostTriggerSamples") or 0)
+    if committed_post != plan.samples_per_channel:
+        raise RuntimeError(
+            f"Digitizer aligned the record to {committed_post} samples, "
+            f"not the planned {plan.samples_per_channel}."
+        )
+    committed = app_config.get("CachedAcq")
+    if isinstance(committed, dict):
+        committed_bytes = committed.get("SampleSize")
+        if (
+            isinstance(committed_bytes, int)
+            and committed_bytes > 0
+            and committed_bytes != plan.sample_bytes
+        ):
+            raise RuntimeError(
+                f"Digitizer sample size is {committed_bytes} bytes. "
+                f"The file plan used {plan.sample_bytes} bytes, so the "
+                f"record was not started."
+            )
+        segment = int(committed.get("SegmentSize") or 0)
+        if segment and segment < plan.samples_per_channel:
+            raise RuntimeError(
+                f"Digitizer committed {segment} samples per channel, "
+                f"short of the requested {plan.samples_per_channel}. "
+                f"Lower the collection limit."
+            )
+
+    if stop_check():
+        raise BulkStopped()
+    emit_state("waiting", "Waiting for the trigger…")
+    if not _child_arm_capture(board, handle, stop_event, halt_event):
+        if stop_check():
+            raise BulkStopped()
+        raise RuntimeError("Digitizer was not ready to start the bulk record.")
+    try:
+        _child_wait_ready(
+            board,
+            handle,
+            None,
+            stop_event,
+            halt_event,
+            on_status,
+            cmd_q,
+            allow_force=False,
+        )
+    except CaptureStopped:
+        raise BulkStopped()
+
+    print("Gage bulk: record complete, writing to disk")
+    write_state = {"last": 0.0}
+
+    def read_chunk(channel: int, offset: int, length: int):
+        if stop_check():
+            raise BulkStopped()
+        return _transfer_exact(board, handle, channel, offset, length)
+
+    def on_progress(bytes_written: int, bytes_total: int, channel: int) -> None:
+        now = time.monotonic()
+        done = bytes_written >= bytes_total
+        if not done and (now - write_state["last"]) < 0.25:
+            return
+        write_state["last"] = now
+        emit_state(
+            "writing",
+            f"Writing channel {channel} to disk "
+            f"({format_bytes(bytes_written)} / "
+            f"{format_bytes(bytes_total)})…",
+            bytes_written=int(bytes_written),
+        )
+        if on_board_status is not None:
+            on_board_status(ACQ_STATUS_READY)
+
+    dc_offset = {}
+    cached = app_config.get("CachedChan") or {}
+    for ch in plan.channels:
+        chan = cached.get(int(ch)) or {}
+        dc_offset[str(ch)] = chan.get("DcOffset", 0) if isinstance(chan, dict) else 0
+    extra = {
+        "sample_offset": committed.get("SampleOffset") if isinstance(committed, dict) else None,
+        "sample_resolution": (
+            committed.get("SampleResolution") if isinstance(committed, dict) else None
+        ),
+        "sample_bits": committed.get("SampleBits") if isinstance(committed, dict) else None,
+        "dc_offset_mv": dc_offset,
+        "trigger": app_config.get("TriggerSettings"),
+        "reference_clock": bool(reference_clock),
+        "board_name": system_info.get("BoardName") if isinstance(system_info, dict) else None,
+    }
+    write_bulk_files(
+        plan,
+        read_chunk,
+        stop_check=stop_check,
+        on_progress=on_progress,
+        simulated=False,
+        extra_meta=extra,
+    )
+    message = completion_message(plan, simulated=False)
+    print(f"Gage bulk: {message}")
+    emit_state("done", message, bytes_written=plan.total_bytes)
 
 
 def _live_view_child_main(
@@ -1184,6 +1511,49 @@ def _live_view_child_main(
                         )
                     except Exception as e:
                         emit("error", str(e))
+                elif op == "bulk":
+                    capturing = False
+                    pending_frame = None
+                    halt_event.clear()
+                    spec_in = cmd[1] if len(cmd) > 1 and isinstance(cmd[1], dict) else {}
+                    try:
+                        _child_collect_bulk(
+                            handle,
+                            system_info,
+                            ini_path,
+                            board,
+                            app_config,
+                            spec_in,
+                            emit,
+                            stop_event,
+                            halt_event,
+                            cmd_q,
+                            on_board_status,
+                        )
+                    except BulkStopped:
+                        print("Gage bulk: cancelled")
+                        emit(
+                            "bulk",
+                            bulk_status(
+                                "cancelled",
+                                "Bulk collection cancelled.",
+                                simulated=False,
+                            ),
+                        )
+                    except BulkLimitError as exc:
+                        print(f"Gage bulk: {exc}")
+                        emit(
+                            "bulk",
+                            bulk_status("error", str(exc), simulated=False),
+                        )
+                    except Exception as exc:
+                        import traceback
+
+                        traceback.print_exc()
+                        emit(
+                            "bulk",
+                            bulk_status("error", str(exc), simulated=False),
+                        )
                 elif op == "spectrum":
                     spec_in = cmd[1] if len(cmd) > 1 else None
                     spectrum_params = (
@@ -1551,6 +1921,8 @@ class LiveViewEngine:
         self._avg_shm: Optional[SharedAverageBuffer] = None
         self._spectrum_consumed: Optional[SpectrumData] = None
         self._traces_seq = -1
+        self._bulk_status = empty_bulk_status()
+        self._bulk_active = False
 
     @property
     def available(self) -> bool:
@@ -1701,6 +2073,46 @@ class LiveViewEngine:
         # Drop any "start again" leftovers from a previous run.
         self._last_sent_channels = None
 
+    def start_bulk(self, spec: dict) -> None:
+        """Queue one deep-memory record. The child writes the file when it ends."""
+        if not isinstance(spec, dict):
+            raise TypeError("bulk spec must be a dict")
+        self._drain_events()
+        if self._proc is None or not self._proc.is_alive():
+            if self._last_error:
+                err = self._last_error
+                self._last_error = None
+                raise RuntimeError(err)
+            self._running = False
+            self._ensure_child()
+        else:
+            # A live-view error from an earlier run must not block this record.
+            self._last_error = None
+        self._bulk_active = True
+        self._bulk_status = bulk_status(
+            "configuring",
+            "Configuring the digitizer…",
+            simulated=False,
+        )
+        self._send(("bulk", dict(spec)))
+
+    def poll_bulk(self) -> dict:
+        """Latest bulk-collection status. Terminal states stick until the next start."""
+        self._drain_events()
+        if (
+            self._bulk_active
+            and self._proc is not None
+            and not self._proc.is_alive()
+        ):
+            code = self._proc.exitcode
+            self._bulk_active = False
+            self._bulk_status = bulk_status(
+                "error",
+                f"Gage capture process exited (code={code}) during bulk collection.",
+                simulated=False,
+            )
+        return copy_bulk_status(self._bulk_status)
+
     def restart_capture(self, enabled_channels: Sequence[int]) -> None:
         """Recycle the Gage child and resume capture with the last config.
 
@@ -1777,6 +2189,12 @@ class LiveViewEngine:
             elif kind == "spectrum":
                 if isinstance(payload, dict) and payload.get("mag") is not None:
                     self._last_spectrum = payload
+            elif kind == "bulk":
+                self._last_heartbeat = time.monotonic()
+                if isinstance(payload, dict):
+                    self._bulk_status = dict(payload)
+                    if payload.get("state") in ("done", "cancelled", "error"):
+                        self._bulk_active = False
             elif kind in ("average_complete", "average_result"):
                 if isinstance(payload, AverageResult):
                     self._average_full = payload
@@ -2252,6 +2670,11 @@ class SimulatedLiveViewEngine:
         self._spectrum_consumed: Optional[SpectrumData] = None
         self._traces_published = False
         self._running = False
+        self._bulk_lock = threading.Lock()
+        self._bulk_stop: Optional[threading.Event] = None
+        self._bulk_thread: Optional[threading.Thread] = None
+        self._bulk_status = empty_bulk_status()
+        self._bulk_active = False
 
     @property
     def available(self) -> bool:
@@ -2259,11 +2682,19 @@ class SimulatedLiveViewEngine:
 
     @property
     def last_heartbeat(self) -> float:
-        return time.monotonic() if self._running else 0.0
+        if self._running or self._bulk_active:
+            return time.monotonic()
+        return 0.0
 
     @property
     def board_phase(self) -> str:
-        return "ready" if self._running else ""
+        if self._running:
+            return "ready"
+        with self._bulk_lock:
+            state = str(self._bulk_status.get("state") or "")
+        if state in ("configuring", "waiting", "acquiring", "writing"):
+            return state
+        return ""
 
     def child_alive(self) -> bool:
         return True
@@ -2273,6 +2704,10 @@ class SimulatedLiveViewEngine:
         print("Gage-less Live View: using simulated waveforms")
 
     def close(self) -> None:
+        self.stop()
+        thread = self._bulk_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
         self._available = False
 
     def stop(self) -> None:
@@ -2280,6 +2715,8 @@ class SimulatedLiveViewEngine:
         self._running = False
         if self._fft_stop is not None:
             self._fft_stop.set()
+        if self._bulk_stop is not None:
+            self._bulk_stop.set()
 
     def start(
         self,
@@ -2553,6 +2990,144 @@ class SimulatedLiveViewEngine:
                 plot = self._last_plot
 
         return plot or {}
+
+    def _set_bulk(self, status: dict) -> None:
+        with self._bulk_lock:
+            self._bulk_status = status
+
+    def start_bulk(self, spec: dict) -> None:
+        """Write a synthetic deep record. ``spec['pace_s']`` delays the file write."""
+        if not isinstance(spec, dict):
+            raise TypeError("bulk spec must be a dict")
+        if self._bulk_stop is not None:
+            self._bulk_stop.set()
+        if self._bulk_thread is not None and self._bulk_thread.is_alive():
+            self._bulk_thread.join(timeout=2.0)
+        stop = threading.Event()
+        self._bulk_stop = stop
+        self._bulk_active = True
+        self._set_bulk(
+            bulk_status("configuring", "Configuring bulk collection…", simulated=True)
+        )
+        try:
+            pace_s = float(spec.get("pace_s", 0.25))
+        except (TypeError, ValueError):
+            pace_s = 0.25
+        if pace_s < 0.0:
+            pace_s = 0.0
+        self._bulk_thread = threading.Thread(
+            target=self._bulk_worker,
+            args=(dict(spec), pace_s, stop),
+            name="BulkCollectSim",
+            daemon=True,
+        )
+        self._bulk_thread.start()
+
+    def poll_bulk(self) -> dict:
+        with self._bulk_lock:
+            return copy_bulk_status(self._bulk_status)
+
+    def _pace_bulk(self, seconds: float, stop: threading.Event) -> None:
+        if seconds <= 0.0:
+            if stop.is_set():
+                raise BulkStopped()
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            if stop.is_set():
+                raise BulkStopped()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            time.sleep(min(0.02, remaining))
+
+    def _bulk_worker(self, spec: dict, pace_s: float, stop: threading.Event) -> None:
+        try:
+            plan = plan_bulk_capture(
+                channels=spec.get("channels") or [1],
+                sample_rate=spec.get("sample_rate") or 0,
+                limit=spec.get("limit"),
+                unit=spec.get("unit"),
+                save_path=str(spec.get("save_path") or ""),
+                input_range_mv=spec.get("input_range_mv") or 2000,
+            )
+            self._set_bulk(
+                bulk_status(
+                    "configuring",
+                    f"No digitizer connected. {describe_plan(plan)}",
+                    plan,
+                    simulated=True,
+                )
+            )
+            ensure_free_space(plan)
+            self._pace_bulk(pace_s * 0.5, stop)
+            self._set_bulk(
+                bulk_status(
+                    "acquiring",
+                    "Simulating acquisition into onboard memory… "
+                    f"{describe_plan(plan)}",
+                    plan,
+                    simulated=True,
+                )
+            )
+            self._pace_bulk(pace_s * 0.5, stop)
+
+            def read_chunk(channel, offset, length):
+                if stop.is_set():
+                    raise BulkStopped()
+                return simulated_sample_chunk(offset, length, channel)
+
+            def on_progress(bytes_written, bytes_total, channel):
+                self._set_bulk(
+                    bulk_status(
+                        "writing",
+                        f"Writing channel {channel} to disk "
+                        f"({format_bytes(bytes_written)} / {format_bytes(bytes_total)})…",
+                        plan,
+                        simulated=True,
+                        bytes_written=int(bytes_written),
+                    )
+                )
+
+            trigger = spec.get("trigger") if isinstance(spec.get("trigger"), dict) else None
+            write_bulk_files(
+                plan,
+                read_chunk,
+                stop_check=stop.is_set,
+                on_progress=on_progress,
+                simulated=True,
+                extra_meta={
+                    "sample_offset": 0,
+                    "sample_resolution": 32768,
+                    "sample_bits": 16,
+                    "dc_offset_mv": {str(ch): 0 for ch in plan.channels},
+                    "trigger": trigger,
+                    "reference_clock": bool(spec.get("reference_clock", False)),
+                },
+            )
+            self._set_bulk(
+                bulk_status(
+                    "done",
+                    completion_message(plan, simulated=True),
+                    plan,
+                    simulated=True,
+                    bytes_written=plan.total_bytes,
+                )
+            )
+        except BulkStopped:
+            self._set_bulk(
+                bulk_status(
+                    "cancelled",
+                    "Bulk collection cancelled.",
+                    simulated=True,
+                )
+            )
+        except Exception as exc:
+            self._set_bulk(
+                bulk_status("error", str(exc), simulated=True)
+            )
+        finally:
+            self._bulk_active = False
 
 
 def gage_extension_available() -> bool:

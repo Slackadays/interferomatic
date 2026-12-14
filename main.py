@@ -30,6 +30,8 @@ from src.config import (
     DEFAULT_M3,
     DEFAULT_APODIZATION,
     DEFAULT_BASELINE_FILE,
+    DEFAULT_BULK_LIMIT,
+    DEFAULT_BULK_UNIT,
     DEFAULT_SAVE_ENABLED,
     DEFAULT_SAVE_FORMAT,
     DEFAULT_SAVE_WHEN,
@@ -49,6 +51,7 @@ from src.config import (
     VALID_EXT_TRIGGER_COUPLINGS,
     VALID_EXT_TRIGGER_IMPEDANCES,
 )
+from src.bulk import BulkLimitError, describe_plan, ensure_free_space, plan_bulk_capture
 from src.scaling import resolve_font_scale, change_font_scale, bind_input_fonts
 from src.live_view import (
     create_live_view_engine,
@@ -315,6 +318,8 @@ class ifmstate:
     threshold = 0.5  # min peak cross-correlation to accept a trace
     interferograms_target = 100000
     average_result: AverageResult | None = None
+    bulk_limit = DEFAULT_BULK_LIMIT
+    bulk_unit = DEFAULT_BULK_UNIT
     ignore_start_until = 0.0
 
 # If the Gage child is silent this long (no frames AND no heartbeat), recycle
@@ -511,6 +516,8 @@ def apply_ui_settings_to_state(ui):
     ifm.channel4 = ui["channel4"]
     ifm.threshold = ui["threshold"]
     ifm.interferograms_target = ui["interferograms"]
+    ifm.bulk_limit = ui["bulk_limit"]
+    ifm.bulk_unit = ui["bulk_unit"]
     _load_baseline_from_path(ifm.baseline_file, announce=False)
 
 
@@ -630,6 +637,8 @@ def refresh_settings_text_wraps():
         "average_status_text",
         "baseline_status_text",
         "baseline_collect_hint",
+        "bulk_collect_hint",
+        "bulk_status_text",
         "gage_less_warning",
     ):
         if dpg.does_item_exist(tag):
@@ -668,6 +677,33 @@ def update_average_status(result=None):
         text = f"Averaging: 0/{target}  ETA …\nwaiting for trigger"
     refresh_settings_text_wraps()
     dpg.set_value("average_status_text", text)
+
+
+def update_bulk_status(text: str) -> None:
+    """Refresh the bulk-collection progress line under the limit controls."""
+    if not dpg.does_item_exist("bulk_status_text"):
+        return
+    refresh_settings_text_wraps()
+    dpg.set_value("bulk_status_text", text)
+
+
+def _current_bulk_limit() -> int:
+    if dpg.does_item_exist("bulk_limit_input"):
+        try:
+            return max(1, int(dpg.get_value("bulk_limit_input")))
+        except (TypeError, ValueError):
+            pass
+    return max(1, int(ifm.bulk_limit))
+
+
+def _current_bulk_unit() -> str:
+    if dpg.does_item_exist("bulk_unit_combo"):
+        unit = dpg.get_value("bulk_unit_combo")
+        if unit in BULK_UNITS:
+            return unit
+    if ifm.bulk_unit in BULK_UNITS:
+        return ifm.bulk_unit
+    return DEFAULT_BULK_UNIT
 
 
 def _build_trigger_dict():
@@ -2129,6 +2165,99 @@ def channel_callback(sender, app_data, user_data):
     update_channel_series_visibility()
     print(f"Channel {channel_number} set to: {'enabled' if enabled else 'disabled'}")
 
+def _start_bulk_collection(channels) -> None:
+    """Arm one deep-memory record. The file is written when the card finishes."""
+    if ifm.live_engine is None or not hasattr(ifm.live_engine, "start_bulk"):
+        show_error_window("Capture engine is not available.")
+        return
+    path = (ifm.save_file or "").strip()
+    if dpg.does_item_exist("save_file_input"):
+        widget_path = dpg.get_value("save_file_input")
+        if isinstance(widget_path, str):
+            path = widget_path.strip()
+            ifm.save_file = path
+    if not path:
+        show_error_window(
+            "Choose a save file before collecting bulk data. "
+            "The record is written there after the digitizer finishes."
+        )
+        return
+    limit = _current_bulk_limit()
+    unit = _current_bulk_unit()
+    ifm.bulk_limit = limit
+    ifm.bulk_unit = unit
+    try:
+        plan = plan_bulk_capture(
+            channels=channels,
+            sample_rate=ifm.samplerate,
+            limit=limit,
+            unit=unit,
+            save_path=path,
+            input_range_mv=ifm.input_range,
+        )
+        ensure_free_space(plan)
+    except BulkLimitError as exc:
+        show_error_window(str(exc))
+        return
+    print(f"Bulk collection: {describe_plan(plan)}")
+    spec = {
+        "channels": list(plan.channels),
+        "sample_rate": plan.sample_rate,
+        "limit": limit,
+        "unit": unit,
+        "save_path": path,
+        "input_range_mv": ifm.input_range,
+        "trigger": _build_trigger_dict(),
+        "reference_clock": bool(ifm.reference_clock),
+        "pace_s": 0.25,
+    }
+    try:
+        ifm.live_engine.start_bulk(spec)
+    except Exception as exc:
+        show_error_window(f"Failed to start bulk collection: {exc}")
+        return
+    update_bulk_status(f"Configuring the digitizer… {describe_plan(plan)}")
+    set_gathering_ui(True)
+    ifm.live_last_frame = time.monotonic()
+
+
+def bulk_tick() -> None:
+    """Poll the capture engine and leave gathering when the file is written."""
+    engine = ifm.live_engine
+    if engine is None or not ifm.gathering or ifm.mode != Mode.COLLECT:
+        return
+    poll = getattr(engine, "poll_bulk", None)
+    if not callable(poll):
+        return
+    try:
+        status = poll()
+    except Exception as exc:
+        msg = str(exc)
+        print(f"Bulk collection error: {msg}")
+        _stop_capture_engine()
+        set_gathering_ui(False)
+        ifm.ignore_start_until = time.monotonic() + 0.4
+        show_error_window(msg)
+        return
+    if not isinstance(status, dict):
+        return
+    message = str(status.get("message") or "")
+    if message:
+        update_bulk_status(message)
+    state = status.get("state")
+    if state not in ("done", "cancelled", "error"):
+        hb = float(getattr(engine, "last_heartbeat", 0.0) or 0.0)
+        if hb > ifm.live_last_frame:
+            ifm.live_last_frame = hb
+        return
+    set_gathering_ui(False)
+    ifm.ignore_start_until = time.monotonic() + 0.4
+    if state == "error":
+        show_error_window(message or "Bulk collection failed.")
+    else:
+        print(message or "Bulk collection finished.")
+
+
 def button1_callback(sender, app_data):
     print("Start/Stop clicked")
     try:
@@ -2140,6 +2269,10 @@ def button1_callback(sender, app_data):
         print("Stopping data gathering...")
         if is_averaging_mode():
             finish_averaging(completed=False)
+        elif ifm.mode == Mode.COLLECT:
+            print("Stopping bulk collection...")
+            update_bulk_status("Stopping…")
+            _stop_capture_engine()
         else:
             _stop_capture_engine()
             set_gathering_ui(False)
@@ -2165,7 +2298,7 @@ def button1_callback(sender, app_data):
         return
 
     if ifm.mode == Mode.COLLECT:
-        show_error_window("Collect bulk data mode is not implemented yet.")
+        _start_bulk_collection(channels)
         return
 
     if is_averaging_mode():
@@ -2227,12 +2360,14 @@ def bulk_limit_callback(sender, app_data):
         value = int(app_data)
     except (TypeError, ValueError):
         return
-    save_config({"bulk_limit": value}, quiet=True)
+    ifm.bulk_limit = max(1, value)
+    save_config({"bulk_limit": ifm.bulk_limit}, quiet=True)
 
 def bulk_unit_callback(sender, app_data):
     if app_data not in BULK_UNITS:
         print(f"Unknown bulk unit selected: {app_data}")
         return
+    ifm.bulk_unit = app_data
     save_config({"bulk_unit": app_data}, quiet=True)
 
 def threshold_callback(sender, app_data):
@@ -2781,14 +2916,43 @@ def main():
                                 )
                             with dpg.tooltip("bulk_limit_input"):
                                 dpg.add_text(
-                                    "Stop bulk collection after this amount of "
-                                    "data or time"
+                                    "How long to record, or how much raw data "
+                                    "to store. Seconds and minutes are the "
+                                    "length of the record. MB and GB are "
+                                    "decimal sizes of the raw file "
+                                    "(1 GB = 1,000,000,000 bytes), totaled "
+                                    "across channels. The digitizer holds "
+                                    "8 gigasamples in onboard memory, shared "
+                                    "by the channels in use: one channel at "
+                                    "100 MS/s records up to 80 s (16 GB of "
+                                    "16-bit samples)."
                                 )
                             with dpg.tooltip("bulk_unit_combo"):
                                 dpg.add_text(
-                                    "Unit for the collection limit: data size "
-                                    "(MB, GB) or duration (seconds, minutes)"
+                                    "MB and GB are decimal data size. Seconds "
+                                    "and minutes are the record length. The "
+                                    "record starts on the trigger, fills "
+                                    "onboard memory, then is written to the "
+                                    "Save file."
                                 )
+                            bulk_hint = dpg.add_text(
+                                "When the record finishes, raw 16-bit samples "
+                                "are written to the Save file. With one channel "
+                                "that path is the file. With several channels "
+                                "the files are name_CH1, name_CH2, and so on. "
+                                "A .bulk.json file records the sample rate and "
+                                "scaling. The Save to file checkbox applies to "
+                                "averaged spectra.",
+                                tag="bulk_collect_hint",
+                                wrap=280,
+                            )
+                            dpg.bind_item_font(bulk_hint, small_font)
+                            bulk_status = dpg.add_text(
+                                "",
+                                tag="bulk_status_text",
+                                wrap=280,
+                            )
+                            dpg.bind_item_font(bulk_status, small_font)
                             dpg.add_spacer(height=20)
 
                         with dpg.collapsing_header(
@@ -3170,8 +3334,10 @@ def main():
                             )
                             with dpg.tooltip("save_file_input"):
                                 dpg.add_text(
-                                    "File for the averaged spectrum. "
-                                    "CSV is text; binary is raw float64 pairs."
+                                    "Average mode: averaged spectrum "
+                                    "(CSV text, or binary float64 pairs). "
+                                    "Bulk mode: raw 16-bit samples written "
+                                    "when onboard collection finishes."
                                 )
 
                             dpg.add_spacer(height=8)
@@ -3401,6 +3567,8 @@ def main():
         if ifm.gathering:
             if ifm.mode == Mode.MONITOR:
                 live_view_tick()
+            elif ifm.mode == Mode.COLLECT:
+                bulk_tick()
             elif is_averaging_mode():
                 average_tick()
         wrap_refresh_counter += 1
