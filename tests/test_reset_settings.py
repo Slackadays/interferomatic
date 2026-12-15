@@ -162,6 +162,112 @@ def test_reset_applies_defaults_to_state_and_widgets(app):
     assert saved[0]["mode"] == defaults["mode"]
 
 
+def test_bulk_mode_hides_live_only_controls(app):
+    """Collect Bulk Data does not use capture rate or averaged-spectrum save."""
+    main_mod, _saved = app
+    with dpg.window(tag="test_win"):
+        dpg.add_group(tag="average_controls")
+        dpg.add_group(tag="bulk_controls")
+        dpg.add_group(tag="max_capture_rate_group")
+        dpg.add_group(tag="save_enabled_group")
+        dpg.add_group(tag="save_when_group")
+
+    hidden = (
+        "max_capture_rate_group",
+        "save_enabled_group",
+        "save_when_group",
+    )
+    for mode in (
+        main_mod.Mode.MONITOR,
+        main_mod.Mode.AVERAGE,
+        main_mod.Mode.BASELINE,
+    ):
+        main_mod.ifm.mode = mode
+        main_mod.update_mode_dependent_widgets()
+        for tag in hidden:
+            assert dpg.get_item_configuration(tag)["show"] is True
+
+    main_mod.ifm.mode = main_mod.Mode.COLLECT
+    main_mod.update_mode_dependent_widgets()
+    for tag in hidden:
+        assert dpg.get_item_configuration(tag)["show"] is False
+    assert dpg.get_item_configuration("bulk_controls")["show"] is True
+    assert dpg.get_item_configuration("average_controls")["show"] is False
+
+
+def test_save_format_dropdown_follows_the_mode(app):
+    main_mod, saved = app
+    main_mod.ifm.mode = main_mod.Mode.AVERAGE
+    main_mod.ifm.save_format = config.SAVE_FORMAT_CSV_WN
+    main_mod.ifm.bulk_save_format = config.BULK_SAVE_FORMAT_RAW
+    with dpg.window(tag="test_win"):
+        dpg.add_combo(
+            tag="save_format_combo",
+            items=list(config.SAVE_FORMAT_ITEMS),
+            default_value=config.SAVE_FORMAT_CSV_NM,
+        )
+        dpg.add_text("spectrum tip", tag="save_format_tooltip_text")
+        dpg.add_text("spectrum file", tag="save_file_tooltip_text")
+
+    main_mod.ifm.mode = main_mod.Mode.COLLECT
+    main_mod.ifm.bulk_save_format = config.BULK_SAVE_FORMAT_CSV
+    main_mod.update_save_format_widgets()
+    items = dpg.get_item_configuration("save_format_combo")["items"]
+    assert items == list(config.BULK_SAVE_FORMAT_ITEMS)
+    assert dpg.get_value("save_format_combo") == config.BULK_SAVE_FORMAT_CSV
+    tip = dpg.get_value("save_format_tooltip_text")
+    assert "starting at 0" in tip
+    assert "volts" in tip
+    assert "nm, amplitude" not in tip
+
+    main_mod.save_format_callback(None, config.BULK_SAVE_FORMAT_RAW)
+    assert main_mod.ifm.bulk_save_format == config.BULK_SAVE_FORMAT_RAW
+    assert main_mod.ifm.save_format == config.SAVE_FORMAT_CSV_WN
+    assert saved[-1] == {"bulk_save_format": config.BULK_SAVE_FORMAT_RAW}
+
+    main_mod.ifm.mode = main_mod.Mode.AVERAGE
+    main_mod.update_save_format_widgets()
+    items = dpg.get_item_configuration("save_format_combo")["items"]
+    assert config.SAVE_FORMAT_CSV_NM in items
+    assert config.BULK_SAVE_FORMAT_CSV not in items
+    assert dpg.get_value("save_format_combo") == config.SAVE_FORMAT_CSV_WN
+    assert "wavelength" in dpg.get_value("save_format_tooltip_text")
+
+    main_mod.save_format_callback(None, config.SAVE_FORMAT_BINARY)
+    assert main_mod.ifm.save_format == config.SAVE_FORMAT_BINARY
+    assert main_mod.ifm.bulk_save_format == config.BULK_SAVE_FORMAT_RAW
+    assert saved[-1] == {"save_format": config.SAVE_FORMAT_BINARY}
+
+
+def test_collect_until_cannot_be_negative(app):
+    main_mod, saved = app
+    with dpg.window(tag="test_win"):
+        main_mod.add_bulk_limit_input(4)
+    cfg = dpg.get_item_configuration("bulk_limit_input")
+    assert cfg["min_value"] == 1
+    assert cfg["min_clamped"] is True
+    assert dpg.get_value("bulk_limit_input") == 4
+
+    main_mod.bulk_limit_callback("bulk_limit_input", -6)
+    assert main_mod.ifm.bulk_limit == 1
+    assert dpg.get_value("bulk_limit_input") == 1
+    assert saved[-1] == {"bulk_limit": 1}
+
+    main_mod.bulk_limit_callback("bulk_limit_input", 0)
+    assert main_mod.ifm.bulk_limit == 1
+    assert dpg.get_value("bulk_limit_input") == 1
+
+    main_mod.bulk_limit_callback("bulk_limit_input", 9)
+    assert main_mod.ifm.bulk_limit == 9
+    assert dpg.get_value("bulk_limit_input") == 9
+
+    dpg.set_value("bulk_limit_input", -2)
+    main_mod.save_ui_settings_from_widgets()
+    assert dpg.get_value("bulk_limit_input") == 1
+    assert saved[-1]["bulk_limit"] == 1
+    assert main_mod._current_bulk_limit() == 1
+
+
 def test_reset_button_is_disabled_with_other_settings(app):
     main_mod, _saved = app
     with dpg.window(tag="test_win"):

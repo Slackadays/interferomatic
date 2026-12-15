@@ -16,6 +16,12 @@ SAVE_FORMAT_CSV_NM = "CSV (nm, amplitude)"
 SAVE_FORMAT_CSV_WN = "CSV (cm^-1, amplitude)"
 SAVE_FORMAT_ITEMS = (SAVE_FORMAT_BINARY, SAVE_FORMAT_CSV_NM, SAVE_FORMAT_CSV_WN)
 DEFAULT_SAVE_FORMAT = SAVE_FORMAT_CSV_NM
+# Bulk Data writes a time record, not a spectrum. Raw keeps the digitizer
+# codes. CSV is sample index and amplitude in volts.
+BULK_SAVE_FORMAT_RAW = "Raw (int16)"
+BULK_SAVE_FORMAT_CSV = "CSV (sample, amplitude)"
+BULK_SAVE_FORMAT_ITEMS = (BULK_SAVE_FORMAT_RAW, BULK_SAVE_FORMAT_CSV)
+DEFAULT_BULK_SAVE_FORMAT = BULK_SAVE_FORMAT_RAW
 SAVE_WHEN_FINISH = "On finish"
 SAVE_WHEN_AUTOSAVE = "Every 10 seconds"
 SAVE_WHEN_ITEMS = (SAVE_WHEN_FINISH, SAVE_WHEN_AUTOSAVE)
@@ -168,6 +174,7 @@ def default_ui_settings():
         "baseline_file": DEFAULT_BASELINE_FILE,
         "save_enabled": DEFAULT_SAVE_ENABLED,
         "save_format": DEFAULT_SAVE_FORMAT,
+        "bulk_save_format": DEFAULT_BULK_SAVE_FORMAT,
         "save_when": DEFAULT_SAVE_WHEN,
         "mode": DEFAULT_MODE,
         "samplerate": DEFAULT_SAMPLERATE,
@@ -202,7 +209,8 @@ def load_ui_settings():
     """
     Load persisted UI field values from config.json.
     Returns a dict with keys: interferograms, threshold, save_file,
-    baseline_file, save_enabled, save_format, save_when, apodization, mode,
+    baseline_file, save_enabled, save_format, bulk_save_format, save_when,
+    apodization, mode,
     samplerate, input_range, bulk_limit, bulk_unit, channel1–channel4,
     pre/post trigger samples, max_capture_rate_hz, trigger options,
     and reference clock.
@@ -237,6 +245,10 @@ def load_ui_settings():
     save_format = config.get("save_format", DEFAULT_SAVE_FORMAT)
     if save_format not in SAVE_FORMAT_ITEMS:
         save_format = DEFAULT_SAVE_FORMAT
+
+    bulk_save_format = config.get("bulk_save_format", DEFAULT_BULK_SAVE_FORMAT)
+    if bulk_save_format not in BULK_SAVE_FORMAT_ITEMS:
+        bulk_save_format = DEFAULT_BULK_SAVE_FORMAT
 
     save_when = config.get("save_when", DEFAULT_SAVE_WHEN)
     if save_when not in SAVE_WHEN_ITEMS:
@@ -387,6 +399,7 @@ def load_ui_settings():
         "baseline_file": baseline_file,
         "save_enabled": save_enabled,
         "save_format": save_format,
+        "bulk_save_format": bulk_save_format,
         "save_when": save_when,
         "mode": mode,
         "samplerate": samplerate,

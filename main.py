@@ -30,7 +30,9 @@ from src.config import (
     DEFAULT_M3,
     DEFAULT_APODIZATION,
     DEFAULT_BASELINE_FILE,
+    BULK_SAVE_FORMAT_ITEMS,
     DEFAULT_BULK_LIMIT,
+    DEFAULT_BULK_SAVE_FORMAT,
     DEFAULT_BULK_UNIT,
     DEFAULT_SAVE_ENABLED,
     DEFAULT_SAVE_FORMAT,
@@ -257,6 +259,7 @@ class ifmstate:
     baseline_axis = None
     save_enabled = DEFAULT_SAVE_ENABLED
     save_format = DEFAULT_SAVE_FORMAT
+    bulk_save_format = DEFAULT_BULK_SAVE_FORMAT
     save_when = DEFAULT_SAVE_WHEN
     last_autosave_t = 0.0
     mode = Mode.MONITOR
@@ -406,8 +409,69 @@ def enabled_channels():
     return channels
 
 
+def _save_format_items():
+    if ifm.mode == Mode.COLLECT:
+        return list(BULK_SAVE_FORMAT_ITEMS)
+    return list(SAVE_FORMAT_ITEMS)
+
+
+def _save_format_value():
+    if ifm.mode == Mode.COLLECT:
+        return ifm.bulk_save_format
+    return ifm.save_format
+
+
+def _save_format_tooltip_text() -> str:
+    if ifm.mode == Mode.COLLECT:
+        return (
+            "Raw (int16): little-endian samples, no header.\n"
+            "CSV (sample, amplitude): sample index starting at 0, "
+            "and amplitude in volts. The record is read into memory, "
+            "converted, then written."
+        )
+    return (
+        "Binary: little-endian float64 pairs "
+        "(x, amplitude) using the current X axis.\n"
+        "CSV (nm, amplitude): wavelength and "
+        "raw FFT amplitude.\n"
+        "CSV (cm^-1, amplitude): wavenumber and "
+        "raw FFT amplitude."
+    )
+
+
+def _save_file_tooltip_text() -> str:
+    if ifm.mode == Mode.COLLECT:
+        return (
+            "Bulk mode writes this path when onboard collection finishes. "
+            "Save format chooses raw 16-bit samples or a CSV of "
+            "sample,amplitude (sample starts at 0, amplitude is volts). "
+            "One channel uses this path. Several channels are named with "
+            "the input, such as name_CH1 and name_CH3."
+        )
+    return (
+        "Average mode: averaged spectrum "
+        "(CSV text, or binary float64 pairs)."
+    )
+
+
+def update_save_format_widgets() -> None:
+    """Point Save format at the bulk record or the averaged spectrum."""
+    items = _save_format_items()
+    value = _save_format_value()
+    if value not in items:
+        value = items[0]
+    if dpg.does_item_exist("save_format_combo"):
+        dpg.configure_item("save_format_combo", items=items)
+        dpg.set_value("save_format_combo", value)
+    if dpg.does_item_exist("save_format_tooltip_text"):
+        dpg.set_value("save_format_tooltip_text", _save_format_tooltip_text())
+    if dpg.does_item_exist("save_file_tooltip_text"):
+        dpg.set_value("save_file_tooltip_text", _save_file_tooltip_text())
+
+
 def update_mode_dependent_widgets():
     """Show only the limit controls and spectrum chart that apply to the mode."""
+    update_save_format_widgets()
     if not dpg.does_item_exist("average_controls"):
         return
     show_average = is_averaging_mode()
@@ -421,6 +485,14 @@ def update_mode_dependent_widgets():
             "baseline_collect_hint", show=ifm.mode == Mode.BASELINE
         )
     dpg.configure_item("bulk_controls", show=show_bulk)
+    # Live View and averaging only. Bulk always writes the Save file.
+    for tag in (
+        "max_capture_rate_group",
+        "save_enabled_group",
+        "save_when_group",
+    ):
+        if dpg.does_item_exist(tag):
+            dpg.configure_item(tag, show=not show_bulk)
     if dpg.does_item_exist("average_status_text"):
         if not show_average:
             dpg.set_value("average_status_text", "")
@@ -489,6 +561,7 @@ def apply_ui_settings_to_state(ui):
     ifm.baseline_file = ui.get("baseline_file", DEFAULT_BASELINE_FILE)
     ifm.save_enabled = ui["save_enabled"]
     ifm.save_format = ui["save_format"]
+    ifm.bulk_save_format = ui.get("bulk_save_format", DEFAULT_BULK_SAVE_FORMAT)
     ifm.save_when = ui["save_when"]
     ifm.mode = Mode[ui["mode"]]
     ifm.samplerate = ui["samplerate"]
@@ -570,7 +643,7 @@ def apply_ui_settings_to_widgets(ui):
     _set_widget_value("save_enabled_checkbox", ui["save_enabled"])
     _set_widget_value("save_file_input", ui["save_file"])
     _set_widget_value("baseline_file_input", ui.get("baseline_file", DEFAULT_BASELINE_FILE))
-    _set_widget_value("save_format_combo", ui["save_format"])
+    update_save_format_widgets()
     _set_widget_value("save_when_combo", ui["save_when"])
     _update_baseline_status()
 
@@ -687,13 +760,26 @@ def update_bulk_status(text: str) -> None:
     dpg.set_value("bulk_status_text", text)
 
 
+def _apply_bulk_limit(value) -> int:
+    """Keep Collect until at 1 or more, in the field and in app state."""
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        try:
+            limit = int(ifm.bulk_limit)
+        except (TypeError, ValueError):
+            limit = 1
+    limit = max(1, limit)
+    ifm.bulk_limit = limit
+    if dpg.does_item_exist("bulk_limit_input") and dpg.get_value("bulk_limit_input") != limit:
+        dpg.set_value("bulk_limit_input", limit)
+    return limit
+
+
 def _current_bulk_limit() -> int:
     if dpg.does_item_exist("bulk_limit_input"):
-        try:
-            return max(1, int(dpg.get_value("bulk_limit_input")))
-        except (TypeError, ValueError):
-            pass
-    return max(1, int(ifm.bulk_limit))
+        return _apply_bulk_limit(dpg.get_value("bulk_limit_input"))
+    return _apply_bulk_limit(ifm.bulk_limit)
 
 
 def _current_bulk_unit() -> str:
@@ -1753,7 +1839,7 @@ def save_ui_settings_from_widgets():
     if dpg.does_item_exist("interferograms_input"):
         data["interferograms"] = int(dpg.get_value("interferograms_input"))
     if dpg.does_item_exist("bulk_limit_input"):
-        data["bulk_limit"] = int(dpg.get_value("bulk_limit_input"))
+        data["bulk_limit"] = _apply_bulk_limit(dpg.get_value("bulk_limit_input"))
     if dpg.does_item_exist("bulk_unit_combo"):
         data["bulk_unit"] = dpg.get_value("bulk_unit_combo")
     if dpg.does_item_exist("threshold_slider"):
@@ -1769,7 +1855,11 @@ def save_ui_settings_from_widgets():
         ifm.baseline_file = data["baseline_file"]
     if dpg.does_item_exist("save_format_combo"):
         fmt = dpg.get_value("save_format_combo")
-        if fmt in SAVE_FORMAT_ITEMS:
+        if ifm.mode == Mode.COLLECT:
+            if fmt in BULK_SAVE_FORMAT_ITEMS:
+                data["bulk_save_format"] = fmt
+                ifm.bulk_save_format = fmt
+        elif fmt in SAVE_FORMAT_ITEMS:
             data["save_format"] = fmt
             ifm.save_format = fmt
     if dpg.does_item_exist("save_when_combo"):
@@ -2194,6 +2284,7 @@ def _start_bulk_collection(channels) -> None:
             unit=unit,
             save_path=path,
             input_range_mv=ifm.input_range,
+            save_format=ifm.bulk_save_format,
         )
         ensure_free_space(plan)
     except BulkLimitError as exc:
@@ -2207,6 +2298,7 @@ def _start_bulk_collection(channels) -> None:
         "unit": unit,
         "save_path": path,
         "input_range_mv": ifm.input_range,
+        "save_format": ifm.bulk_save_format,
         "trigger": _build_trigger_dict(),
         "reference_clock": bool(ifm.reference_clock),
         "pace_s": 0.25,
@@ -2357,11 +2449,23 @@ def interferograms_callback(sender, app_data):
 
 def bulk_limit_callback(sender, app_data):
     try:
-        value = int(app_data)
+        int(app_data)
     except (TypeError, ValueError):
         return
-    ifm.bulk_limit = max(1, value)
-    save_config({"bulk_limit": ifm.bulk_limit}, quiet=True)
+    limit = _apply_bulk_limit(app_data)
+    save_config({"bulk_limit": limit}, quiet=True)
+
+
+def add_bulk_limit_input(default_value: int):
+    """Collect-until amount. The minus button and typed values stop at 1."""
+    return dpg.add_input_int(
+        tag="bulk_limit_input",
+        default_value=int(default_value),
+        width=200,
+        min_value=1,
+        min_clamped=True,
+        callback=bulk_limit_callback,
+    )
 
 def bulk_unit_callback(sender, app_data):
     if app_data not in BULK_UNITS:
@@ -2387,6 +2491,13 @@ def save_file_text_callback(sender, app_data):
     save_config({"save_file": ifm.save_file}, quiet=True)
 
 def save_format_callback(sender, app_data):
+    if ifm.mode == Mode.COLLECT:
+        if app_data not in BULK_SAVE_FORMAT_ITEMS:
+            return
+        ifm.bulk_save_format = app_data
+        save_config({"bulk_save_format": app_data}, quiet=True)
+        print(f"Bulk save format set to: {app_data}")
+        return
     if app_data not in SAVE_FORMAT_ITEMS:
         return
     ifm.save_format = app_data
@@ -2695,17 +2806,16 @@ def main():
             )
 
             with dpg.table_row():
-                # --- Left: all controls (scrollable) ---
+                # --- Left: fixed Start/Stop, then the scrollable settings ---
                 with dpg.table_cell():
+                    # Own window so the button stays put when settings scroll.
                     with dpg.child_window(
-                        tag="settings_panel",
+                        tag="startstop_panel",
                         width=-1,
-                        height=-1,
                         border=False,
-                        autosize_x=False,
-                        autosize_y=False,
-                        # Without a border, ImGui skips WindowPadding unless this
-                        # is set — so width=-1 controls were flush on the right.
+                        auto_resize_y=True,
+                        no_scrollbar=True,
+                        no_scroll_with_mouse=True,
                         always_use_window_padding=True,
                     ):
                         dpg.add_spacer(height=20)
@@ -2755,6 +2865,17 @@ def main():
                         dpg.add_spacer(height=20)
                         dpg.add_separator()
 
+                    with dpg.child_window(
+                        tag="settings_panel",
+                        width=-1,
+                        height=-1,
+                        border=False,
+                        autosize_x=False,
+                        autosize_y=False,
+                        # Without a border, ImGui skips WindowPadding unless this
+                        # is set — so width=-1 controls were flush on the right.
+                        always_use_window_padding=True,
+                    ):
                         add_settings_label("Choose mode", small_font)
                         dpg.add_combo(
                             items=list(MODE_LABELS.values()),
@@ -2901,12 +3022,7 @@ def main():
                         ):
                             add_settings_label("Collect until", small_font)
                             with dpg.group(horizontal=True):
-                                dpg.add_input_int(
-                                    tag="bulk_limit_input",
-                                    default_value=ui["bulk_limit"],
-                                    width=200,
-                                    callback=bulk_limit_callback,
-                                )
+                                add_bulk_limit_input(ui["bulk_limit"])
                                 dpg.add_combo(
                                     items=list(BULK_UNITS),
                                     tag="bulk_unit_combo",
@@ -2918,14 +3034,16 @@ def main():
                                 dpg.add_text(
                                     "How long to record, or how much raw data "
                                     "to store. Seconds and minutes are the "
-                                    "length of the record. MB and GB are "
-                                    "decimal sizes of the raw file "
+                                    "length of the record. MB and GB are the "
+                                    "captured 16-bit size "
                                     "(1 GB = 1,000,000,000 bytes), totaled "
-                                    "across channels. The digitizer holds "
-                                    "8 gigasamples in onboard memory, shared "
-                                    "by the channels in use: one channel at "
-                                    "100 MS/s records up to 80 s (16 GB of "
-                                    "16-bit samples)."
+                                    "across the saved channels. A CSV file is "
+                                    "larger than that on disk. The digitizer "
+                                    "holds 8 gigasamples. Channel 1 alone uses "
+                                    "all of it (80 s at 100 MS/s, 16 GB). "
+                                    "Channels 1 and 3 split it in half. "
+                                    "Channel 2 or 4 turns on all four inputs, "
+                                    "so each one gets a quarter."
                                 )
                             with dpg.tooltip("bulk_unit_combo"):
                                 dpg.add_text(
@@ -2936,13 +3054,16 @@ def main():
                                     "Save file."
                                 )
                             bulk_hint = dpg.add_text(
-                                "When the record finishes, raw 16-bit samples "
-                                "are written to the Save file. With one channel "
-                                "that path is the file. With several channels "
-                                "the files are name_CH1, name_CH2, and so on. "
+                                "When the record finishes, it is written to "
+                                "the Save file in the Save format below. "
+                                "Raw is 16-bit samples. CSV is "
+                                "sample,amplitude: sample starts at 0 and "
+                                "amplitude is volts. With one channel that "
+                                "path is the file. With several channels each "
+                                "file is named with its input, such as "
+                                "name_CH1 and name_CH3. "
                                 "A .bulk.json file records the sample rate and "
-                                "scaling. The Save to file checkbox applies to "
-                                "averaged spectra.",
+                                "scaling.",
                                 tag="bulk_collect_hint",
                                 wrap=280,
                             )
@@ -3018,26 +3139,32 @@ def main():
                                     "Sets the Live View vertical scale."
                                 )
 
-                            dpg.add_spacer(height=8)
-                            add_settings_label("Max capture rate (Hz)", small_font)
-                            dpg.add_input_int(
-                                tag="max_capture_rate_input",
-                                default_value=ifm.max_capture_rate_hz,
-                                width=SETTINGS_WIDTH,
-                                min_value=MIN_MAX_CAPTURE_RATE_HZ,
-                                max_value=MAX_MAX_CAPTURE_RATE_HZ,
-                                min_clamped=True,
-                                max_clamped=True,
-                                callback=max_capture_rate_callback,
-                            )
-                            with dpg.tooltip("max_capture_rate_input"):
-                                dpg.add_text(
-                                    "Maximum Live View / averaging capture "
-                                    "attempts per second. Limited by trigger "
-                                    "rate, transfer time, and monitor refresh. "
-                                    f"Range {MIN_MAX_CAPTURE_RATE_HZ}–"
-                                    f"{MAX_MAX_CAPTURE_RATE_HZ} Hz."
+                            with dpg.group(
+                                tag="max_capture_rate_group",
+                                show=ifm.mode != Mode.COLLECT,
+                            ):
+                                dpg.add_spacer(height=8)
+                                add_settings_label(
+                                    "Max capture rate (Hz)", small_font
                                 )
+                                dpg.add_input_int(
+                                    tag="max_capture_rate_input",
+                                    default_value=ifm.max_capture_rate_hz,
+                                    width=SETTINGS_WIDTH,
+                                    min_value=MIN_MAX_CAPTURE_RATE_HZ,
+                                    max_value=MAX_MAX_CAPTURE_RATE_HZ,
+                                    min_clamped=True,
+                                    max_clamped=True,
+                                    callback=max_capture_rate_callback,
+                                )
+                                with dpg.tooltip("max_capture_rate_input"):
+                                    dpg.add_text(
+                                        "Maximum Live View / averaging capture "
+                                        "attempts per second. Limited by trigger "
+                                        "rate, transfer time, and monitor refresh. "
+                                        f"Range {MIN_MAX_CAPTURE_RATE_HZ}–"
+                                        f"{MAX_MAX_CAPTURE_RATE_HZ} Hz."
+                                    )
 
                         dpg.add_separator()
                         dpg.add_spacer(height=20)
@@ -3307,19 +3434,23 @@ def main():
                             label="Interferomatic settings",
                             default_open=True,
                         ):
-                            dpg.add_checkbox(
-                                label="Save to file",
-                                tag="save_enabled_checkbox",
-                                default_value=ifm.save_enabled,
-                                callback=save_enabled_callback,
-                            )
-                            with dpg.tooltip("save_enabled_checkbox"):
-                                dpg.add_text(
-                                    "Write the averaged spectrum to the "
-                                    "path below. Unchecked: nothing is saved."
+                            with dpg.group(
+                                tag="save_enabled_group",
+                                show=ifm.mode != Mode.COLLECT,
+                            ):
+                                dpg.add_checkbox(
+                                    label="Save to file",
+                                    tag="save_enabled_checkbox",
+                                    default_value=ifm.save_enabled,
+                                    callback=save_enabled_callback,
                                 )
+                                with dpg.tooltip("save_enabled_checkbox"):
+                                    dpg.add_text(
+                                        "Write the averaged spectrum to the "
+                                        "path below. Unchecked: nothing is saved."
+                                    )
+                                dpg.add_spacer(height=8)
 
-                            dpg.add_spacer(height=8)
                             add_settings_label("Save file", small_font)
                             dpg.add_input_text(
                                 tag="save_file_input",
@@ -3334,47 +3465,45 @@ def main():
                             )
                             with dpg.tooltip("save_file_input"):
                                 dpg.add_text(
-                                    "Average mode: averaged spectrum "
-                                    "(CSV text, or binary float64 pairs). "
-                                    "Bulk mode: raw 16-bit samples written "
-                                    "when onboard collection finishes."
+                                    _save_file_tooltip_text(),
+                                    tag="save_file_tooltip_text",
                                 )
 
                             dpg.add_spacer(height=8)
                             add_settings_label("Save format", small_font)
                             dpg.add_combo(
                                 tag="save_format_combo",
-                                items=list(SAVE_FORMAT_ITEMS),
-                                default_value=ifm.save_format,
+                                items=_save_format_items(),
+                                default_value=_save_format_value(),
                                 width=SETTINGS_WIDTH,
                                 callback=save_format_callback,
                             )
                             with dpg.tooltip("save_format_combo"):
                                 dpg.add_text(
-                                    "Binary: little-endian float64 pairs "
-                                    "(x, amplitude) using the current X axis.\n"
-                                    "CSV (nm, amplitude): wavelength and "
-                                    "raw FFT amplitude.\n"
-                                    "CSV (cm^-1, amplitude): wavenumber and "
-                                    "raw FFT amplitude."
+                                    _save_format_tooltip_text(),
+                                    tag="save_format_tooltip_text",
                                 )
 
-                            dpg.add_spacer(height=8)
-                            add_settings_label("When to save", small_font)
-                            dpg.add_combo(
-                                tag="save_when_combo",
-                                items=list(SAVE_WHEN_ITEMS),
-                                default_value=ifm.save_when,
-                                width=SETTINGS_WIDTH,
-                                callback=save_when_callback,
-                            )
-                            with dpg.tooltip("save_when_combo"):
-                                dpg.add_text(
-                                    "On finish: write once when averaging "
-                                    "stops (target reached or Stop).\n"
-                                    "Every 10 seconds: overwrite the file "
-                                    "while averaging, and again at the end."
+                            with dpg.group(
+                                tag="save_when_group",
+                                show=ifm.mode != Mode.COLLECT,
+                            ):
+                                dpg.add_spacer(height=8)
+                                add_settings_label("When to save", small_font)
+                                dpg.add_combo(
+                                    tag="save_when_combo",
+                                    items=list(SAVE_WHEN_ITEMS),
+                                    default_value=ifm.save_when,
+                                    width=SETTINGS_WIDTH,
+                                    callback=save_when_callback,
                                 )
+                                with dpg.tooltip("save_when_combo"):
+                                    dpg.add_text(
+                                        "On finish: write once when averaging "
+                                        "stops (target reached or Stop).\n"
+                                        "Every 10 seconds: overwrite the file "
+                                        "while averaging, and again at the end."
+                                    )
 
                             dpg.add_spacer(height=8)
                             dpg.add_button(

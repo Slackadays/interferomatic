@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Phazer
+GenericName=Interferogram Viewer
+Comment=View Interferomatic bulk records and apply filters, a bell, and a Hilbert envelope
+Exec=/usr/bin/python3 /home/gage/interferomatic/phazer/main.py
+TryExec=/usr/bin/python3
+Path=/home/gage/interferomatic/phazer
+Icon=applications-science
+Terminal=false
+StartupNotify=true
+Categories=Science;Physics;Engineering;
+Keywords=interferometry;interferogram;filter;Hilbert;Phazer;bulk;

@@ -15,6 +15,7 @@ def test_default_ui_settings_factory_values():
     assert ui["baseline_file"] == config.DEFAULT_BASELINE_FILE
     assert ui["save_enabled"] is config.DEFAULT_SAVE_ENABLED
     assert ui["save_format"] == config.DEFAULT_SAVE_FORMAT
+    assert ui["bulk_save_format"] == config.DEFAULT_BULK_SAVE_FORMAT
     assert ui["save_when"] == config.DEFAULT_SAVE_WHEN
     assert ui["mode"] == config.DEFAULT_MODE
     assert ui["samplerate"] == config.DEFAULT_SAMPLERATE
@@ -78,6 +79,29 @@ def test_save_config_writes_defaults_without_dropping_font_scale(tmp_path, monke
     assert on_disk["font_scale"] == 0.75
     assert on_disk["samplerate"] == config.DEFAULT_SAMPLERATE
     assert on_disk["mode"] == config.DEFAULT_MODE
+
+
+def test_load_ui_settings_rejects_an_unknown_bulk_save_format(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"bulk_save_format": "CSV (nm, amplitude)"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_PATH", path)
+    loaded = config.load_ui_settings()
+    assert loaded["bulk_save_format"] == config.DEFAULT_BULK_SAVE_FORMAT
+    assert loaded["save_format"] == config.DEFAULT_SAVE_FORMAT
+
+
+def test_load_ui_settings_keeps_a_bulk_csv_choice(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"bulk_save_format": config.BULK_SAVE_FORMAT_CSV}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_PATH", path)
+    loaded = config.load_ui_settings()
+    assert loaded["bulk_save_format"] == config.BULK_SAVE_FORMAT_CSV
 
 
 def test_load_ui_settings_accepts_baseline_mode_and_file(tmp_path, monkeypatch):

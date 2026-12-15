@@ -58,7 +58,7 @@ from src.averaging import (
     InterferogramAverager,
     downsample_minmax,
 )
-from src.config import MAX_LIVE_SAMPLES
+from src.config import BULK_SAVE_FORMAT_RAW, MAX_LIVE_SAMPLES
 from src.bulk import (
     BulkLimitError,
     BulkStopped,
@@ -70,8 +70,11 @@ from src.bulk import (
     empty_bulk_status,
     format_bytes,
     format_duration,
+    format_samples,
     ONBOARD_MEMORY_SAMPLES,
+    acquisition_channel_count,
     ensure_free_space,
+    gage_channel_indexes,
     plan_bulk_capture,
     simulated_sample_chunk,
     write_bulk_files,
@@ -367,47 +370,56 @@ def normalize_live_window(
     return pre, post
 
 
-def _mode_for_channels(enabled: Sequence[int]) -> int:
+def _mode_for_channels(
+    enabled: Sequence[int],
+    channel_count: int = 4,
+    board_count: int = 1,
+) -> int:
     import GageConstants as gc
 
     # CSE1642 rejects CS_MODE_POWER_ON (CS_INVALID_ACQ_MODE). Analog-frontend
     # power-save pauses are handled by waiting through BUSY_CALIB instead.
+    # Channel indexes follow the driver: single=1, dual=1 and 3, quad=1..4.
     if not enabled:
         return gc.CS_MODE_SINGLE
-    highest = max(enabled)
-    if highest <= 1:
+    try:
+        count = acquisition_channel_count(
+            enabled, channel_count=channel_count, board_count=board_count
+        )
+    except BulkLimitError:
+        return gc.CS_MODE_QUAD
+    if count <= 1:
         return gc.CS_MODE_SINGLE
-    if highest <= 2:
+    if count == 2:
         return gc.CS_MODE_DUAL
     return gc.CS_MODE_QUAD
 
 
-def _acquisition_mode(enabled: Sequence[int], reference_clock: bool = False) -> int:
+def _acquisition_mode(
+    enabled: Sequence[int],
+    reference_clock: bool = False,
+    channel_count: int = 4,
+    board_count: int = 1,
+) -> int:
     """Channel-count mode plus optional CS_MODE_REFERENCE_CLK (10 MHz)."""
     import GageConstants as gc
 
-    mode = _mode_for_channels(enabled)
+    mode = _mode_for_channels(
+        enabled, channel_count=channel_count, board_count=board_count
+    )
     if reference_clock:
         mode |= gc.CS_MODE_REFERENCE_CLK
     return mode
 
 
 def _active_channel_indices(mode: int, channel_count: int, board_count: int) -> List[int]:
+    """Indexes CsTransfer accepts for this mode, including a reference-clock bit."""
     import GageConstants as gc
-    import GageSupport as gs
 
-    masked = mode & gc.CS_MASKED_MODE
-    if board_count <= 1:
-        if masked >= gc.CS_MODE_QUAD:
-            n = min(4, channel_count)
-        elif masked >= gc.CS_MODE_DUAL:
-            n = min(2, channel_count)
-        else:
-            n = min(1, channel_count)
-        return list(range(1, n + 1))
-
-    increment = gs.CalculateChannelIndexIncrement(mode, channel_count, board_count)
-    return list(range(1, channel_count + 1, increment))
+    masked = int(mode) & gc.CS_MASKED_MODE
+    if masked <= 0:
+        masked = gc.CS_MODE_SINGLE
+    return list(gage_channel_indexes(masked, channel_count, board_count))
 
 
 def raw_to_volts(buffer, acq: dict, chan: dict) -> np.ndarray:
@@ -686,7 +698,16 @@ def _child_configure(
     if not isinstance(acq, dict):
         raise RuntimeError(PyGage.GetErrorString(acq))
 
-    mode = _acquisition_mode(enabled, reference_clock)
+    # Mode has to be chosen from this board's channel count. A 4-input Razor
+    # uses indexes 1 / 1,3 / 1..4; a 2-input board is dense (1 and 2).
+    channel_count = int(system_info["ChannelCount"])
+    board_count = int(system_info["BoardCount"])
+    mode = _acquisition_mode(
+        enabled,
+        reference_clock,
+        channel_count=channel_count,
+        board_count=board_count,
+    )
     acq["Mode"] = mode
     if reference_clock:
         # Reference clock is not ExtClk sampling; it locks the internal
@@ -712,8 +733,6 @@ def _child_configure(
     if status < 0:
         raise RuntimeError(PyGage.GetErrorString(status))
 
-    channel_count = int(system_info["ChannelCount"])
-    board_count = int(system_info["BoardCount"])
     active = _active_channel_indices(mode, channel_count, board_count)
 
     for ch in active:
@@ -971,6 +990,9 @@ def _child_collect_bulk(
         f"(driver MaxMemory={reported})"
     )
 
+    channel_count = int(info.get("ChannelCount") or 4)
+    board_count = int(info.get("BoardCount") or 1)
+    save_format = spec.get("save_format") or BULK_SAVE_FORMAT_RAW
     plan = plan_bulk_capture(
         channels=channels,
         sample_rate=sample_rate,
@@ -978,9 +1000,12 @@ def _child_collect_bulk(
         unit=unit,
         save_path=str(save_path),
         input_range_mv=range_mv,
+        save_format=save_format,
         sample_bytes=sample_bytes,
         depth_increment=depth_inc,
         memory_samples=memory_samples,
+        channel_count=channel_count,
+        board_count=board_count,
     )
     print(f"Gage bulk: {describe_plan(plan)}")
     ensure_free_space(plan)
@@ -1080,6 +1105,14 @@ def _child_collect_bulk(
                 f"short of the requested {plan.samples_per_channel}. "
                 f"Lower the collection limit."
             )
+        import GageConstants as gc
+
+        committed_mode = int(committed.get("Mode") or 0) & int(gc.CS_MASKED_MODE)
+        if committed_mode != plan.mode_channels:
+            raise RuntimeError(
+                f"Digitizer committed a {committed_mode}-channel mode, "
+                f"not the planned {plan.mode_channels}-channel mode."
+            )
 
     if stop_check():
         raise BulkStopped()
@@ -1110,27 +1143,37 @@ def _child_collect_bulk(
             raise BulkStopped()
         return _transfer_exact(board, handle, channel, offset, length)
 
-    def on_progress(bytes_written: int, bytes_total: int, channel: int) -> None:
+    def on_progress(samples_done: int, samples_total: int, channel: int, stage: str = "writing") -> None:
         now = time.monotonic()
-        done = bytes_written >= bytes_total
+        done = samples_done >= samples_total
         if not done and (now - write_state["last"]) < 0.25:
             return
         write_state["last"] = now
+        if stage == "reading":
+            action = f"Reading channel {channel} from the digitizer"
+        else:
+            action = f"Writing channel {channel} to disk"
         emit_state(
             "writing",
-            f"Writing channel {channel} to disk "
-            f"({format_bytes(bytes_written)} / "
-            f"{format_bytes(bytes_total)})…",
-            bytes_written=int(bytes_written),
+            f"{action} "
+            f"({format_samples(samples_done)} / "
+            f"{format_samples(samples_total)})…",
+            bytes_written=int(samples_done),
         )
         if on_board_status is not None:
             on_board_status(ACQ_STATUS_READY)
 
     dc_offset = {}
+    channel_range = {}
     cached = app_config.get("CachedChan") or {}
     for ch in plan.channels:
         chan = cached.get(int(ch)) or {}
-        dc_offset[str(ch)] = chan.get("DcOffset", 0) if isinstance(chan, dict) else 0
+        if isinstance(chan, dict):
+            dc_offset[str(ch)] = chan.get("DcOffset", 0)
+            channel_range[str(ch)] = chan.get("InputRange", plan.input_range_mv)
+        else:
+            dc_offset[str(ch)] = 0
+            channel_range[str(ch)] = plan.input_range_mv
     extra = {
         "sample_offset": committed.get("SampleOffset") if isinstance(committed, dict) else None,
         "sample_resolution": (
@@ -1138,8 +1181,10 @@ def _child_collect_bulk(
         ),
         "sample_bits": committed.get("SampleBits") if isinstance(committed, dict) else None,
         "dc_offset_mv": dc_offset,
+        "channel_input_range_mv": channel_range,
         "trigger": app_config.get("TriggerSettings"),
         "reference_clock": bool(reference_clock),
+        "acquisition_mode": committed.get("Mode") if isinstance(committed, dict) else None,
         "board_name": system_info.get("BoardName") if isinstance(system_info, dict) else None,
     }
     write_bulk_files(
@@ -3050,6 +3095,7 @@ class SimulatedLiveViewEngine:
                 unit=spec.get("unit"),
                 save_path=str(spec.get("save_path") or ""),
                 input_range_mv=spec.get("input_range_mv") or 2000,
+                save_format=spec.get("save_format") or BULK_SAVE_FORMAT_RAW,
             )
             self._set_bulk(
                 bulk_status(
@@ -3077,15 +3123,20 @@ class SimulatedLiveViewEngine:
                     raise BulkStopped()
                 return simulated_sample_chunk(offset, length, channel)
 
-            def on_progress(bytes_written, bytes_total, channel):
+            def on_progress(samples_done, samples_total, channel, stage="writing"):
+                if stage == "reading":
+                    action = f"Reading channel {channel} from the digitizer"
+                else:
+                    action = f"Writing channel {channel} to disk"
                 self._set_bulk(
                     bulk_status(
                         "writing",
-                        f"Writing channel {channel} to disk "
-                        f"({format_bytes(bytes_written)} / {format_bytes(bytes_total)})…",
+                        f"{action} "
+                        f"({format_samples(samples_done)} / "
+                        f"{format_samples(samples_total)})…",
                         plan,
                         simulated=True,
-                        bytes_written=int(bytes_written),
+                        bytes_written=int(samples_done),
                     )
                 )
 
