@@ -4,6 +4,10 @@ The window is a vertical stack: interferogram, optional spectrogram slot,
 then the filter and Phazer controls. The spectrogram is not computed.
 A full-record FFT does not fit in memory.
 
+The interferogram can also be shown as a stack of center bursts. Each burst
+is a row of colored blocks, or a slice in a model that can be turned and
+exported.
+
 Samples stay resident as IEEE binary128 volts. Apply allocates one more array of
 the same length and can be cancelled. The previous array is dropped, and a
 cancelled worker is joined, before that allocation, so three full copies are
@@ -23,6 +27,17 @@ from pathlib import Path
 import dearpygui.dearpygui as dpg
 import numpy as np
 
+from src.bursts import (
+    MAX_VIEW_CELLS,
+    BurstError,
+    colormap_rgba,
+    pool_image,
+    sample_colors,
+    scene_axes,
+    snap_stack_shape,
+    stack_center_bursts,
+    write_glb,
+)
 from src.filters import (
     FAMILIES,
     MODES,
@@ -69,6 +84,12 @@ _ORDER_NOTE = (
     "Transforms run on the whole record, in order: high/low pass, bell, "
     "Hilbert envelope."
 )
+
+_VIEW_RECORD = "Whole record"
+_VIEW_IMAGE = "Center-burst image"
+_VIEW_MODEL = "Center-burst model"
+# Heatmaps larger than this are averaged down so the plot stays responsive.
+_HEAT_CELLS = 1_500_000
 
 _INPUT_TYPES = frozenset(
     {
@@ -340,6 +361,19 @@ class PhazerApp:
         self._view_stamp = 0.0
         self._view_precise = False
         self._frame = 0
+        self.stack = None
+        self.stack_uses_filtered = False
+        self._yaw = 1.08
+        self._pitch = -0.31
+        self._dist = 4.4
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._orbit = False
+        self._pan_drag = False
+        self._burst_fit = 0
+        self._heat_reduced = False
+        self._model_reduced = False
+        self._heat_rows = 0
 
     def run(self, on_frame=None) -> None:
         try:
@@ -400,6 +434,10 @@ class PhazerApp:
                     category=dpg.mvThemeCat_Plots,
                 )
         dpg.bind_theme("global_theme")
+        with dpg.colormap_registry():
+            dpg.add_colormap(
+                colormap_rgba(), qualitative=False, tag="burst_cmap"
+            )
         dpg.setup_dearpygui()
         dpg.show_viewport()
         dpg.set_global_font_scale(self.font_scale)
@@ -424,6 +462,20 @@ class PhazerApp:
             dpg.add_file_extension(
                 ".*", parent="file_dialog", custom_text="All files (*.*)"
             )
+            dpg.add_file_dialog(
+                label="Export center-burst model",
+                directory_selector=False,
+                show=False,
+                callback=self.on_export_file,
+                tag="export_dialog",
+                modal=True,
+                width=1400,
+                height=800,
+                default_filename="center_bursts.glb",
+            )
+            dpg.add_file_extension(
+                ".glb", parent="export_dialog", custom_text="glTF (*.glb)"
+            )
 
             with dpg.child_window(
                 tag="plot_child",
@@ -433,52 +485,98 @@ class PhazerApp:
                 autosize_x=False,
                 autosize_y=False,
             ):
-                with dpg.subplots(
-                    1,
-                    1,
-                    label="",
-                    tag="plot_subplots",
-                    width=-1,
-                    height=-1,
-                    row_ratios=(1.0,),
-                    no_title=True,
-                ):
+                # Each view is its own group. Hiding the subplot itself leaves
+                # the interferogram on screen and pushes the other views below it.
+                with dpg.group(tag="record_view"):
+                    with dpg.subplots(
+                        1,
+                        1,
+                        label="",
+                        tag="plot_subplots",
+                        width=-1,
+                        height=-1,
+                        row_ratios=(1.0,),
+                        no_title=True,
+                    ):
+                        with dpg.plot(
+                            label="Interferogram",
+                            tag="interferogram",
+                            width=-1,
+                            height=-1,
+                        ):
+                            dpg.add_plot_legend()
+                            dpg.add_plot_axis(dpg.mvXAxis, label="time (s)", tag="x_axis")
+                            dpg.add_plot_axis(dpg.mvYAxis, label="volts", tag="y_axis")
+                            dpg.add_line_series(
+                                [0.0],
+                                [0.0],
+                                label="Raw",
+                                parent="y_axis",
+                                tag="raw_series",
+                                show=False,
+                            )
+                            dpg.add_line_series(
+                                [0.0],
+                                [0.0],
+                                label="Filtered",
+                                parent="y_axis",
+                                tag="proc_series",
+                                show=False,
+                            )
+                        with dpg.plot(
+                            label="Spectrogram — full-record FFT does not fit in memory",
+                            tag="spec_plot",
+                            show=False,
+                            width=-1,
+                            height=-1,
+                        ):
+                            dpg.add_plot_axis(dpg.mvXAxis, label="time (s)", tag="spec_x")
+                            dpg.add_plot_axis(
+                                dpg.mvYAxis, label="frequency", tag="spec_y"
+                            )
+                with dpg.group(tag="burst_image_view", show=False):
                     with dpg.plot(
-                        label="Interferogram",
-                        tag="interferogram",
+                        label="Center bursts",
+                        tag="burst_plot",
                         width=-1,
                         height=-1,
                     ):
-                        dpg.add_plot_legend()
-                        dpg.add_plot_axis(dpg.mvXAxis, label="time (s)", tag="x_axis")
-                        dpg.add_plot_axis(dpg.mvYAxis, label="volts", tag="y_axis")
-                        dpg.add_line_series(
-                            [0.0],
-                            [0.0],
-                            label="Raw",
-                            parent="y_axis",
-                            tag="raw_series",
-                            show=False,
-                        )
-                        dpg.add_line_series(
-                            [0.0],
-                            [0.0],
-                            label="Filtered",
-                            parent="y_axis",
-                            tag="proc_series",
-                            show=False,
-                        )
-                    with dpg.plot(
-                        label="Spectrogram — full-record FFT does not fit in memory",
-                        tag="spec_plot",
-                        show=False,
-                        width=-1,
-                        height=-1,
-                    ):
-                        dpg.add_plot_axis(dpg.mvXAxis, label="time (s)", tag="spec_x")
                         dpg.add_plot_axis(
-                            dpg.mvYAxis, label="frequency", tag="spec_y"
+                            dpg.mvXAxis,
+                            label="samples from center",
+                            tag="burst_x",
                         )
+                        with dpg.plot_axis(
+                            dpg.mvYAxis, label="center burst", tag="burst_y"
+                        ):
+                            dpg.add_heat_series(
+                                [0.0],
+                                1,
+                                1,
+                                tag="burst_heat",
+                                scale_min=-1.0,
+                                scale_max=1.0,
+                                bounds_min=(0.0, 0.0),
+                                bounds_max=(1.0, 1.0),
+                                # An empty format leaves the cells as color only.
+                                # A format string is drawn in the middle of every block.
+                                format="",
+                            )
+                    dpg.bind_colormap("burst_plot", "burst_cmap")
+                # Triangles, not a software raster: one matrix turns the stack.
+                with dpg.group(tag="burst_model_view", show=False):
+                    with dpg.drawlist(tag="burst_draw", width=10, height=10):
+                        with dpg.draw_layer(
+                            tag="burst_layer",
+                            depth_clipping=True,
+                            perspective_divide=True,
+                            cull_mode=dpg.mvCullMode_None,
+                        ):
+                            dpg.set_clip_space("burst_layer", 0, 0, 10, 10, -1.0, 1.0)
+                            # draw_node is a context manager. Calling it without
+                            # `with` does not leave a node to attach the slices to.
+                            with dpg.draw_node(tag="burst_node"):
+                                pass
 
             with dpg.child_window(tag="control_child", width=-1, height=-1, border=False):
                 with dpg.group(horizontal=True):
@@ -594,6 +692,14 @@ class PhazerApp:
                             )
                             self._note("hilbert_note", _HILBERT_NOTE)
                         with dpg.table_cell():
+                            self._label("Display")
+                            dpg.add_combo(
+                                tag="display_mode",
+                                items=[_VIEW_RECORD, _VIEW_IMAGE, _VIEW_MODEL],
+                                default_value=_VIEW_RECORD,
+                                width=-1,
+                                callback=self.on_display,
+                            )
                             self._label("Sample rate (Hz)")
                             dpg.add_input_double(
                                 tag="sample_rate",
@@ -619,6 +725,54 @@ class PhazerApp:
                                 tag="show_spec",
                                 default_value=False,
                                 callback=self.on_spectrogram,
+                            )
+                            dpg.add_separator()
+                            self._label("Center width (samples)")
+                            dpg.add_input_int(
+                                tag="burst_width",
+                                default_value=4096,
+                                width=-1,
+                                step=128,
+                                callback=self.on_burst_param,
+                                user_data="width",
+                            )
+                            self._label("Bucket (samples)")
+                            dpg.add_input_int(
+                                tag="burst_bucket",
+                                default_value=8,
+                                width=-1,
+                                step=1,
+                                callback=self.on_burst_param,
+                                user_data="bucket",
+                            )
+                            self._label("Colored blocks")
+                            dpg.add_input_int(
+                                tag="burst_blocks",
+                                default_value=512,
+                                width=-1,
+                                step=16,
+                                callback=self.on_burst_param,
+                                user_data="blocks",
+                            )
+                            dpg.add_checkbox(
+                                label="Use filtered trace",
+                                tag="burst_filtered",
+                                default_value=False,
+                                show=False,
+                                callback=self.on_burst_source,
+                            )
+                            self._note("burst_note", "")
+                            dpg.add_button(
+                                label="Show stack",
+                                tag="stack_button",
+                                width=-1,
+                                callback=self.on_show_stack,
+                            )
+                            dpg.add_button(
+                                label="Export model",
+                                tag="export_button",
+                                width=-1,
+                                callback=self.on_export,
                             )
                             dpg.add_button(
                                 label="Reset view",
@@ -672,6 +826,14 @@ class PhazerApp:
                     dpg.add_text("Stop the load or the transform.")
                 with dpg.tooltip("clear_button"):
                     dpg.add_text("Drop the transformed trace and show the raw record.")
+                with dpg.tooltip("stack_button"):
+                    dpg.add_text(
+                        "Find each center burst and stack a window around it.\n"
+                        "The image is one row per burst. The model stacks the\n"
+                        "slices along the horizontal axis."
+                    )
+                with dpg.tooltip("export_button"):
+                    dpg.add_text("Save the stack as a glTF model (.glb).")
                 dpg.add_progress_bar(
                     tag="progress",
                     default_value=0.0,
@@ -698,12 +860,43 @@ class PhazerApp:
                 )
 
         self._bind_series_themes()
-        for tag in ("interferogram", "spec_plot", "record_summary", "status", "order_note"):
+        with dpg.handler_registry(tag="burst_handlers"):
+            dpg.add_mouse_click_handler(
+                button=dpg.mvMouseButton_Left,
+                callback=self.on_model_press,
+                user_data="orbit",
+            )
+            dpg.add_mouse_click_handler(
+                button=dpg.mvMouseButton_Right,
+                callback=self.on_model_press,
+                user_data="pan",
+            )
+            dpg.add_mouse_release_handler(callback=self.on_model_release)
+            dpg.add_mouse_drag_handler(
+                button=dpg.mvMouseButton_Left,
+                threshold=0.0,
+                callback=self.on_model_orbit,
+            )
+            dpg.add_mouse_drag_handler(
+                button=dpg.mvMouseButton_Right,
+                threshold=0.0,
+                callback=self.on_model_pan,
+            )
+            dpg.add_mouse_wheel_handler(callback=self.on_model_zoom)
+        for tag in (
+            "interferogram",
+            "spec_plot",
+            "burst_plot",
+            "record_summary",
+            "status",
+            "order_note",
+        ):
             if dpg.does_item_exist(tag):
                 dpg.bind_item_font(tag, "small_font")
         bind_input_fonts()
         self._style_processed()
         self._refresh_notes()
+        self._refresh_burst_note()
         self._sync_buttons()
         dpg.maximize_viewport()
         dpg.set_primary_window("main_window", True)
@@ -749,7 +942,7 @@ class PhazerApp:
             iir_x = int(dpg.get_item_pos("iir_enabled")[0])
             if iir_x > bell_x + 80:
                 column = max(180, iir_x - bell_x - 28)
-        for tag in ("bell_note", "iir_note", "hilbert_note"):
+        for tag in ("bell_note", "iir_note", "hilbert_note", "burst_note"):
             if dpg.does_item_exist(tag):
                 dpg.configure_item(tag, wrap=int(column))
         for tag in ("status", "record_summary", "order_note", "error_text"):
@@ -767,6 +960,7 @@ class PhazerApp:
         if height > 0:
             reserve = min(reserve, max(220, height - 320))
         dpg.configure_item("plot_child", height=-max(200, int(reserve)))
+        self._layout_burst_view()
 
     def _assign(self, tag: str, value) -> None:
         self.updating = True
@@ -842,6 +1036,14 @@ class PhazerApp:
             dpg.configure_item("clear_button", enabled=True)
         if dpg.does_item_exist("open_button"):
             dpg.configure_item("open_button", enabled=True)
+        if dpg.does_item_exist("stack_button"):
+            dpg.configure_item(
+                "stack_button", enabled=self.record is not None and not running
+            )
+        if dpg.does_item_exist("export_button"):
+            dpg.configure_item(
+                "export_button", enabled=self.stack is not None and not running
+            )
 
     def _poll(self) -> None:
         with self.lock:
@@ -899,6 +1101,10 @@ class PhazerApp:
         if kind == "apply":
             _kind, array, envelope, index, volts, key, elapsed = inbox
             self._install_apply(array, envelope, index, volts, key, elapsed)
+            return
+        if kind == "stack":
+            _kind, stack, filtered, elapsed = inbox
+            self._install_stack(stack, filtered, elapsed)
 
     def _show_error(self, exc: BaseException) -> None:
         text = str(exc).strip() or exc.__class__.__name__
@@ -945,6 +1151,7 @@ class PhazerApp:
         self.proc_overview = None
         self.applied_key = None
         self.load_seconds = None
+        self._drop_stack()
         self._set_stage("Reading")
         self._assign("path_input", str(info.path))
         try:
@@ -1113,6 +1320,7 @@ class PhazerApp:
                 "show_proc",
                 label="Show envelope" if envelope else "Show filtered trace",
             )
+        self._sync_burst_source()
 
     def _commit_rate(self, rate: float, quiet: bool) -> bool:
         if self.record is None:
@@ -1237,6 +1445,13 @@ class PhazerApp:
                 dpg.configure_item("plot_subplots", rows=1, row_ratios=(1.0,))
 
     def on_reset_view(self, sender=None, app_data=None, user_data=None) -> None:
+        mode = self._display_mode()
+        if mode == _VIEW_MODEL:
+            self._reset_camera()
+            return
+        if mode == _VIEW_IMAGE:
+            self._fit_burst_axes()
+            return
         self._request_reset()
 
     def on_scale(self, sender=None, app_data=None, user_data=None) -> None:
@@ -1279,6 +1494,8 @@ class PhazerApp:
         self.applied_key = None
         if had:
             gc.collect()
+        if self.stack_uses_filtered:
+            self._drop_stack()
         self._style_processed()
         self._redraw()
         self._arm_y_fit()
@@ -1331,6 +1548,8 @@ class PhazerApp:
         self.processed = None
         self.proc_overview = None
         self.proc_is_envelope = False
+        if self.stack_uses_filtered:
+            self._drop_stack()
         self._style_processed()
         self._set_stage("Applying")
         self.thread = threading.Thread(
@@ -1460,6 +1679,14 @@ class PhazerApp:
             dpg.set_axis_limits("y_axis", self._y_limits[0], self._y_limits[1])
 
     def _process_axes(self) -> None:
+        if self._burst_fit > 0:
+            self._push_burst_axes()
+            self._burst_fit -= 1
+            if self._burst_fit == 0:
+                if dpg.does_item_exist("burst_x"):
+                    dpg.set_axis_limits_auto("burst_x")
+                if dpg.does_item_exist("burst_y"):
+                    dpg.set_axis_limits_auto("burst_y")
         # Dear PyGui drops set_axis_limits if they are unlocked before a frame
         # draws them. Hold the reset for a few frames, then give control back.
         if self._force_frames > 0:
@@ -1625,6 +1852,457 @@ class PhazerApp:
         dpg.set_value(tag, _xy(x, y))
         dpg.configure_item(tag, show=True)
         return y
+
+    def _display_mode(self) -> str:
+        if not dpg.does_item_exist("display_mode"):
+            return _VIEW_RECORD
+        return str(dpg.get_value("display_mode") or _VIEW_RECORD)
+
+    def _apply_display(self) -> None:
+        mode = self._display_mode()
+        record = mode == _VIEW_RECORD
+        image = mode == _VIEW_IMAGE
+        model = mode == _VIEW_MODEL
+        if dpg.does_item_exist("record_view"):
+            dpg.configure_item("record_view", show=record)
+        if dpg.does_item_exist("burst_image_view"):
+            dpg.configure_item("burst_image_view", show=image)
+        if dpg.does_item_exist("burst_model_view"):
+            dpg.configure_item("burst_model_view", show=model)
+        if image or model:
+            self._layout_burst_view()
+
+    def _layout_burst_view(self) -> None:
+        if not dpg.does_item_exist("plot_child"):
+            return
+        image = (
+            dpg.does_item_exist("burst_image_view")
+            and dpg.is_item_shown("burst_image_view")
+        )
+        model = (
+            dpg.does_item_exist("burst_model_view")
+            and dpg.is_item_shown("burst_model_view")
+        )
+        if not image and not model:
+            return
+        size = dpg.get_item_rect_size("plot_child")
+        width = max(10, int(size[0] or 0))
+        height = max(10, int(size[1] or 0))
+        if width < 20 or height < 20:
+            return
+        if image and dpg.does_item_exist("burst_plot"):
+            dpg.configure_item("burst_plot", width=-1, height=height)
+        if model and dpg.does_item_exist("burst_draw"):
+            dpg.configure_item("burst_draw", width=width, height=height)
+            self._apply_camera()
+
+    def _refresh_burst_note(self) -> None:
+        if not dpg.does_item_exist("burst_note"):
+            return
+        try:
+            width = int(dpg.get_value("burst_width"))
+            bucket = int(dpg.get_value("burst_bucket"))
+            blocks = int(dpg.get_value("burst_blocks"))
+        except (TypeError, ValueError):
+            return
+        dpg.set_value(
+            "burst_note",
+            f"{width:,} samples, {blocks:,} blocks of {bucket:,}. "
+            "One row per burst. The model stacks those slices on the "
+            "horizontal axis. Drag to turn it, right-drag to pan, wheel to zoom.",
+        )
+
+    def _sync_burst_source(self) -> None:
+        if not dpg.does_item_exist("burst_filtered"):
+            return
+        have = self.processed is not None
+        dpg.configure_item("burst_filtered", show=have, enabled=have)
+        if not have:
+            self._assign("burst_filtered", False)
+
+    def _drop_stack(self) -> None:
+        self.stack = None
+        self.stack_uses_filtered = False
+        self._heat_reduced = False
+        self._model_reduced = False
+        self._heat_rows = 0
+        self._clear_model()
+        if dpg.does_item_exist("burst_heat"):
+            dpg.configure_item(
+                "burst_heat",
+                rows=1,
+                cols=1,
+                bounds_min=(0.0, 0.0),
+                bounds_max=(1.0, 1.0),
+            )
+            # A heat series stores its samples as one channel: a list of lists.
+            dpg.set_value("burst_heat", [[0.0]])
+        if self._display_mode() != _VIEW_RECORD:
+            self._assign("display_mode", _VIEW_RECORD)
+            self._apply_display()
+
+    def _clear_model(self) -> None:
+        if dpg.does_item_exist("burst_node"):
+            dpg.delete_item("burst_node", children_only=True)
+
+    def on_display(self, sender=None, app_data=None, user_data=None) -> None:
+        if self.updating:
+            return
+        self._apply_display()
+        if (
+            self._display_mode() != _VIEW_RECORD
+            and self.stack is None
+            and self.record is not None
+        ):
+            self.set_status("Show stack to build the center bursts.", error=False)
+
+    def on_burst_param(self, sender=None, app_data=None, user_data=None) -> None:
+        if self.updating:
+            return
+        try:
+            width = int(dpg.get_value("burst_width"))
+            bucket = int(dpg.get_value("burst_bucket"))
+            blocks = int(dpg.get_value("burst_blocks"))
+        except (TypeError, ValueError):
+            self.set_status(
+                "Center width, bucket, and colored blocks must be whole numbers.",
+                error=True,
+            )
+            return
+        width, bucket, blocks = snap_stack_shape(
+            width, bucket, blocks, str(user_data or "blocks")
+        )
+        self.updating = True
+        try:
+            dpg.set_value("burst_width", width)
+            dpg.set_value("burst_bucket", bucket)
+            dpg.set_value("burst_blocks", blocks)
+        finally:
+            self.updating = False
+        self._refresh_burst_note()
+        if self.stack is None:
+            return
+        if (
+            width != int(self.stack.width)
+            or bucket != int(self.stack.bucket)
+            or blocks != int(self.stack.blocks)
+        ):
+            self.set_status("Stack settings changed. Show stack to update.", error=False)
+
+    def on_burst_source(self, sender=None, app_data=None, user_data=None) -> None:
+        if self.updating or self.stack is None:
+            return
+        filtered = bool(app_data) and self.processed is not None
+        if filtered != self.stack_uses_filtered:
+            self.set_status("Stack source changed. Show stack to update.", error=False)
+
+    def on_show_stack(self, sender=None, app_data=None, user_data=None) -> None:
+        if self.record is None:
+            self.set_status("Open a bulk file first.", error=True)
+            return
+        if self.thread is not None and self.thread.is_alive():
+            return
+        try:
+            width = int(dpg.get_value("burst_width"))
+            bucket = int(dpg.get_value("burst_bucket"))
+            blocks = int(dpg.get_value("burst_blocks"))
+        except (TypeError, ValueError):
+            self.set_status(
+                "Center width, bucket, and colored blocks must be whole numbers.",
+                error=True,
+            )
+            return
+        width, bucket, blocks = snap_stack_shape(width, bucket, blocks, "blocks")
+        self.updating = True
+        try:
+            dpg.set_value("burst_width", width)
+            dpg.set_value("burst_bucket", bucket)
+            dpg.set_value("burst_blocks", blocks)
+        finally:
+            self.updating = False
+        self._refresh_burst_note()
+        filtered = bool(dpg.get_value("burst_filtered")) and self.processed is not None
+        samples = self.processed if filtered else self.record.volts
+        self._cancel_job()
+        self.generation += 1
+        generation = self.generation
+        state = RunState()
+        self.run_state = state
+        self.job_kind = "stack"
+        self._set_stage("Finding center bursts")
+        self.thread = threading.Thread(
+            target=self._stack_worker,
+            args=(samples, width, bucket, blocks, filtered, generation, state),
+            name="phazer-stack",
+            daemon=True,
+        )
+        self.thread.start()
+        self._sync_buttons()
+
+    def _stack_worker(self, samples, width, bucket, blocks, filtered, generation, state) -> None:
+        try:
+            started = time.perf_counter()
+            stack = stack_center_bursts(
+                samples,
+                width=width,
+                bucket=bucket,
+                blocks=blocks,
+                state=state,
+                stage=self._set_stage,
+            )
+            elapsed = time.perf_counter() - started
+            self._post(generation, ("stack", stack, bool(filtered), elapsed))
+        except Cancelled:
+            self._post(generation, ("cancel", None))
+        except BurstError as exc:
+            self._post(generation, ("user", str(exc)))
+        except MemoryError:
+            self._post(
+                generation,
+                ("user", "Not enough memory to stack the center bursts."),
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self._post(generation, ("error", exc))
+
+    def _install_stack(self, stack, filtered: bool, elapsed: float) -> None:
+        self.stack = stack
+        self.stack_uses_filtered = bool(filtered)
+        self._publish_heat()
+        self._publish_model()
+        if self._display_mode() == _VIEW_RECORD:
+            self._assign("display_mode", _VIEW_IMAGE)
+        self._apply_display()
+        self._fit_burst_axes()
+        self._reset_camera()
+        text = self._stack_status(elapsed)
+        self.set_status(text, error=False)
+        print(text)
+
+    def _stack_status(self, elapsed: float) -> str:
+        stack = self.stack
+        if stack is None:
+            return ""
+        count = int(stack.image.shape[0])
+        rate = 0.0 if self.record is None else float(self.record.sample_rate_hz)
+        if stack.period_samples and rate > 0.0:
+            gap = f"every {stack.period_samples / rate * 1e3:.4g} ms"
+        else:
+            gap = "spacing not estimated"
+        source = "filtered trace" if self.stack_uses_filtered else "raw record"
+        return (
+            f"{count} center bursts, {gap}, from the {source}. "
+            f"Window {stack.width:,} samples "
+            f"({stack.blocks:,} × {stack.bucket:,}) in {elapsed:.1f} s."
+        )
+
+    def _publish_heat(self) -> None:
+        stack = self.stack
+        if stack is None or not dpg.does_item_exist("burst_heat"):
+            return
+        grid, self._heat_reduced = pool_image(stack.image, _HEAT_CELLS)
+        rows, cols = int(grid.shape[0]), int(grid.shape[1])
+        self._heat_rows = rows
+        limit = float(stack.color_limit)
+        dpg.configure_item(
+            "burst_heat",
+            rows=rows,
+            cols=cols,
+            scale_min=-limit,
+            scale_max=limit,
+            bounds_min=(-stack.width / 2.0, -0.5),
+            bounds_max=(stack.width / 2.0, rows - 0.5),
+        )
+        # ImPlot paints the first row at the top of the bounds. Reverse the
+        # rows so the y axis is the burst index, with burst 0 at y = 0.
+        shown = np.ascontiguousarray(grid[::-1], dtype=np.float64).ravel()
+        # Dear PyGui rejects a bare list or a bare array here. One channel,
+        # holding the row-major samples, is the value it keeps.
+        dpg.set_value("burst_heat", [shown])
+        label = "Center bursts"
+        if self._heat_reduced:
+            label = f"Center bursts (shown as {rows} × {cols})"
+        if dpg.does_item_exist("burst_plot"):
+            dpg.configure_item("burst_plot", label=label)
+
+    def _fit_burst_axes(self) -> None:
+        if self.stack is None:
+            return
+        self._burst_fit = 3
+        self._push_burst_axes()
+
+    def _push_burst_axes(self) -> None:
+        stack = self.stack
+        if stack is None:
+            return
+        rows = int(self._heat_rows or stack.image.shape[0])
+        half = float(stack.width) / 2.0
+        if dpg.does_item_exist("burst_x"):
+            dpg.set_axis_limits("burst_x", -half, half)
+        if dpg.does_item_exist("burst_y"):
+            dpg.set_axis_limits("burst_y", -0.5, max(0.5, rows - 0.5))
+
+    def _publish_model(self) -> None:
+        self._clear_model()
+        stack = self.stack
+        if stack is None or not dpg.does_item_exist("burst_node"):
+            return
+        grid, self._model_reduced = pool_image(stack.image, MAX_VIEW_CELLS)
+        x, z, y = scene_axes(grid, stack.color_limit)
+        colors = sample_colors(grid, stack.color_limit)
+        rows, cols = int(grid.shape[0]), int(grid.shape[1])
+        parent = "burst_node"
+        for i in range(rows):
+            xi = float(x[i])
+            if cols < 2:
+                dpg.draw_line(
+                    (xi, 0.0, 0.0),
+                    (xi, float(y[i, 0]), 0.0),
+                    parent=parent,
+                    color=[230, 232, 236, 255],
+                    thickness=2.0,
+                )
+                continue
+            crest = [(xi, float(y[i, j]), float(z[j])) for j in range(cols)]
+            base = [(xi, 0.0, float(z[j])) for j in range(cols)]
+            for j in range(cols - 1):
+                fill = [
+                    int((int(colors[i, j, k]) + int(colors[i, j + 1, k])) // 2)
+                    for k in range(3)
+                ]
+                fill.append(255)
+                dpg.draw_triangle(
+                    base[j],
+                    crest[j],
+                    crest[j + 1],
+                    parent=parent,
+                    fill=fill,
+                    color=fill,
+                    thickness=0,
+                )
+                dpg.draw_triangle(
+                    base[j],
+                    crest[j + 1],
+                    base[j + 1],
+                    parent=parent,
+                    fill=fill,
+                    color=fill,
+                    thickness=0,
+                )
+            dpg.draw_polyline(
+                crest, parent=parent, color=[230, 232, 236, 230], thickness=1.15
+            )
+            dpg.draw_polyline(
+                base, parent=parent, color=[140, 144, 152, 160], thickness=1.0
+            )
+
+    def _reset_camera(self) -> None:
+        self._yaw = 1.08
+        self._pitch = -0.31
+        self._dist = 4.4
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._apply_camera()
+
+    def _apply_camera(self) -> None:
+        if not dpg.does_item_exist("burst_node") or not dpg.does_item_exist("burst_draw"):
+            return
+        config = dpg.get_item_configuration("burst_draw")
+        width = max(10, int(config.get("width") or 10))
+        height = max(10, int(config.get("height") or 10))
+        if dpg.does_item_exist("burst_layer"):
+            dpg.set_clip_space("burst_layer", 0, 0, width, height, -1.0, 1.0)
+        proj = dpg.create_perspective_matrix(0.70, float(width) / float(height), 0.05, 80.0)
+        view = dpg.create_fps_matrix([0.0, 0.12, float(self._dist)], 0.0, 0.0)
+        rot = dpg.create_rotation_matrix(float(self._yaw), [0.0, 1.0, 0.0])
+        rot = rot * dpg.create_rotation_matrix(float(self._pitch), [1.0, 0.0, 0.0])
+        trans = dpg.create_translation_matrix(
+            [float(self._pan_x), float(self._pan_y), 0.0]
+        )
+        dpg.apply_transform("burst_node", proj * view * trans * rot)
+
+    def _model_hovered(self) -> bool:
+        if (
+            not dpg.does_item_exist("burst_model_view")
+            or not dpg.is_item_shown("burst_model_view")
+            or not dpg.does_item_exist("burst_draw")
+        ):
+            return False
+        return bool(dpg.is_item_hovered("burst_draw"))
+
+    def on_model_press(self, sender=None, app_data=None, user_data=None) -> None:
+        if not self._model_hovered():
+            return
+        if user_data == "pan":
+            self._pan_drag = True
+        else:
+            self._orbit = True
+
+    def on_model_release(self, sender=None, app_data=None, user_data=None) -> None:
+        self._orbit = False
+        self._pan_drag = False
+
+    def on_model_orbit(self, sender=None, app_data=None, user_data=None) -> None:
+        if not self._orbit or not isinstance(app_data, (list, tuple)) or len(app_data) < 3:
+            return
+        self._yaw += float(app_data[1]) * 0.007
+        self._pitch = float(np.clip(self._pitch - float(app_data[2]) * 0.005, -1.2, 1.2))
+        self._apply_camera()
+
+    def on_model_pan(self, sender=None, app_data=None, user_data=None) -> None:
+        if not self._pan_drag or not isinstance(app_data, (list, tuple)) or len(app_data) < 3:
+            return
+        scale = 0.0022 * float(self._dist)
+        self._pan_x += float(app_data[1]) * scale
+        self._pan_y -= float(app_data[2]) * scale
+        self._apply_camera()
+
+    def on_model_zoom(self, sender=None, app_data=None, user_data=None) -> None:
+        if not self._model_hovered():
+            return
+        if isinstance(app_data, (list, tuple)):
+            delta = float(app_data[-1]) if app_data else 0.0
+        else:
+            delta = float(app_data)
+        if delta == 0.0:
+            return
+        factor = 0.9 if delta > 0.0 else 1.1
+        self._dist = float(np.clip(self._dist * factor, 1.6, 18.0))
+        self._apply_camera()
+
+    def on_export(self, sender=None, app_data=None, user_data=None) -> None:
+        if self.stack is None:
+            self.set_status("Show stack before exporting the model.", error=True)
+            return
+        folder = Path.home() / "Desktop"
+        if self.record is not None:
+            folder = self.record.info.path.parent
+        if dpg.does_item_exist("export_dialog"):
+            dpg.configure_item(
+                "export_dialog",
+                default_path=str(folder if folder.is_dir() else Path.home()),
+                default_filename="center_bursts.glb",
+            )
+            dpg.show_item("export_dialog")
+
+    def on_export_file(self, sender=None, app_data=None, user_data=None) -> None:
+        if self.stack is None:
+            return
+        chosen = path_from_file_dialog(app_data)
+        if not chosen:
+            return
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".glb":
+            dest = dest.with_suffix(".glb")
+        rate = 1.0 if self.record is None else float(self.record.sample_rate_hz)
+        try:
+            path, vertices, reduced = write_glb(dest, self.stack, rate)
+        except OSError as exc:
+            self.set_status(f"Could not export the model: {exc}", error=True)
+            return
+        note = " The mesh was reduced so the file stays openable." if reduced else ""
+        self.set_status(f"Exported {vertices:,} vertices to {path}.{note}", error=False)
+        print(f"Exported {path} ({vertices} vertices)")
 
 
 def main(argv: list[str] | None = None) -> None:
